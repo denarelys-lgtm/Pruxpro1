@@ -32,6 +32,7 @@ import android.view.Surface;
 import android.widget.Toast;
 import androidx.annotation.NonNull;
 import com.example.detectcamera.core.PruxCore;
+import com.example.detectcamera.core.PruxPrefs;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 
@@ -49,6 +50,7 @@ public class CameraService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final int PROJECTION_NOTIF_ID = 99;
     private static final int PUERTO_WEB = 8080;
+    private static final long CAMERA_WATCHDOG_MS = 15_000L;
 
     private static CameraService instance;
 
@@ -68,6 +70,25 @@ public class CameraService extends Service {
     private boolean camaraActiva = false;
     private String selectedCameraId = "0";
 
+    private final Runnable cameraWatchdog = new Runnable() {
+        @Override public void run() {
+            try {
+                if (PruxPrefs.isCameraOn()
+                        && (!camaraActiva || cameraDevice == null || captureSession == null)) {
+                    Log.w("CameraService", "Watchdog: cámara no operativa, reabriendo");
+                    reportCoreState("camera", "ERROR", "CAMERA_WATCHDOG_RESTART");
+                    iniciarCamara();
+                }
+            } catch (Throwable t) {
+                Log.w("CameraService", "Watchdog error", t);
+            } finally {
+                if (backgroundHandler != null) {
+                    backgroundHandler.postDelayed(this, CAMERA_WATCHDOG_MS);
+                }
+            }
+        }
+    };
+
     public static synchronized boolean isInstanceNull() {
         return instance == null;
     }
@@ -79,6 +100,7 @@ public class CameraService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        PruxPrefs.init(this);
         instance = this;
         reportCoreState("camera", "STARTING", "CAMERA_SERVICE_STARTING");
         createNotificationChannel();
@@ -114,6 +136,8 @@ public class CameraService extends Service {
 
         iniciarServidor("", "");
         reportCoreState("camera", "RUNNING", "CAMERA_SERVICE_STARTED");
+
+        backgroundHandler.postDelayed(cameraWatchdog, CAMERA_WATCHDOG_MS);
     }
 
     @Override
@@ -135,6 +159,15 @@ public class CameraService extends Service {
                     && pass != null && !pass.trim().isEmpty()) {
                 webServer.setCredenciales(user, pass);
             }
+        }
+
+        if (PruxPrefs.isCameraOn() && !camaraActiva) {
+            iniciarCamara();
+        }
+
+        if (backgroundHandler != null) {
+            backgroundHandler.removeCallbacks(cameraWatchdog);
+            backgroundHandler.postDelayed(cameraWatchdog, CAMERA_WATCHDOG_MS);
         }
 
         return START_STICKY;
@@ -212,6 +245,8 @@ public class CameraService extends Service {
             Log.e("CameraService", "Error WebServer: " + e.getMessage(), e);
         }
     }
+
+    // ───────────────── MediaProjection: INTACTO ─────────────────
 
     public void activarCapturaPantalla() {
         backgroundHandler.post(() -> {
@@ -300,14 +335,36 @@ public class CameraService extends Service {
         Log.i("CameraService", "Proyección de pantalla detenida y recursos liberados por completo.");
     }
 
+    // ───────────────── Cámara: ahora eterna ─────────────────
+
     public synchronized void iniciarCamara() {
-        if (camaraActiva) return;
+        PruxPrefs.setCameraOn(true);
+
+        if (camaraActiva && cameraDevice != null && captureSession != null) return;
+
+        limpiarCamaraInterna();
+
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED) {
+            if (MediaProjectionHelper.isPruxAdbAvailable(this)) {
+                try {
+                    MediaProjectionHelper.ejecutarComandoShell(this,
+                            "pm grant " + getPackageName() + " android.permission.CAMERA");
+                    Log.i("CameraService", "Permiso de cámara re-otorgado vía ADB");
+                } catch (Throwable t) {
+                    Log.w("CameraService", "ADB grant CAMERA falló", t);
+                }
+                if (backgroundHandler != null) {
+                    backgroundHandler.postDelayed(this::iniciarCamara, 1500L);
+                }
+            } else {
+                reportCoreState("camera", "PERMISSION_DENIED", "CAMERA_PERMISSION_MISSING");
+            }
+            return;
+        }
+
         CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
         try {
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
-
             imageReaderCamera = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2);
             imageReaderCamera.setOnImageAvailableListener(reader -> {
                 Image img = null;
@@ -337,21 +394,41 @@ public class CameraService extends Service {
 
                 @Override
                 public void onDisconnected(@NonNull CameraDevice camera) {
-                    camera.close();
+                    Log.w("CameraService", "Cámara desconectada, reintentando en 5s");
+                    try { camera.close(); } catch (Exception ignored) {}
                     cameraDevice = null;
+                    captureSession = null;
+                    reportCoreState("camera", "ERROR", "CAMERA_DISCONNECTED");
+                    if (backgroundHandler != null) {
+                        backgroundHandler.postDelayed(() -> {
+                            if (PruxPrefs.isCameraOn()) iniciarCamara();
+                        }, 5_000L);
+                    }
                 }
 
                 @Override
                 public void onError(@NonNull CameraDevice camera, int error) {
-                    camera.close();
+                    Log.e("CameraService", "Cámara error " + error + ", reintentando en 5s");
+                    try { camera.close(); } catch (Exception ignored) {}
                     cameraDevice = null;
+                    captureSession = null;
+                    reportCoreState("camera", "ERROR", "CAMERA_ERROR_" + error);
+                    if (backgroundHandler != null) {
+                        backgroundHandler.postDelayed(() -> {
+                            if (PruxPrefs.isCameraOn()) iniciarCamara();
+                        }, 5_000L);
+                    }
                 }
             }, backgroundHandler);
 
             camaraActiva = true;
-            actualizarNotificacionYServicio(screenCaptureController != null && screenCaptureController.isRunning());
+            reportCoreState("camera", "RUNNING", "CAMERA_STARTED");
+            actualizarNotificacionYServicio(
+                    screenCaptureController != null && screenCaptureController.isRunning());
         } catch (Exception e) {
+            camaraActiva = false;
             Log.e("CameraService", "Error abriendo cámara: " + e.getMessage(), e);
+            reportCoreState("camera", "ERROR", "CAMERA_OPEN_FAILED");
         }
     }
 
@@ -373,36 +450,48 @@ public class CameraService extends Service {
                 }
 
                 @Override
-                public void onConfigureFailed(@NonNull CameraCaptureSession session) {}
+                public void onConfigureFailed(@NonNull CameraCaptureSession session) {
+                    captureSession = null;
+                    reportCoreState("camera", "ERROR", "CAMERA_SESSION_CONFIGURE_FAILED");
+                }
             }, backgroundHandler);
         } catch (Exception e) {
             Log.e("CameraService", "Error creando sesión cámara", e);
+            reportCoreState("camera", "ERROR", "CAMERA_SESSION_EXCEPTION");
         }
     }
 
     public synchronized void detenerCamara() {
-        if (!camaraActiva) return;
-        try {
-            if (captureSession != null) {
-                captureSession.close();
-                captureSession = null;
-            }
-            if (cameraDevice != null) {
-                cameraDevice.close();
-                cameraDevice = null;
-            }
-            if (imageReaderCamera != null) {
-                imageReaderCamera.close();
-                imageReaderCamera = null;
-            }
-        } catch (Exception e) {
-            Log.e("CameraService", "Error deteniendo cámara", e);
-        }
-        camaraActiva = false;
+        PruxPrefs.setCameraOn(false);
+        limpiarCamaraInterna();
         if (webServer != null) {
             webServer.actualizarFrameCamara(null);
         }
-        actualizarNotificacionYServicio(screenCaptureController != null && screenCaptureController.isRunning());
+        actualizarNotificacionYServicio(
+                screenCaptureController != null && screenCaptureController.isRunning());
+        reportCoreState("camera", "STOPPED", "CAMERA_STOPPED");
+    }
+
+    private void limpiarCamaraInterna() {
+        try { if (captureSession != null) captureSession.close(); } catch (Exception ignored) {}
+        try { if (cameraDevice != null) cameraDevice.close(); } catch (Exception ignored) {}
+        try { if (imageReaderCamera != null) imageReaderCamera.close(); } catch (Exception ignored) {}
+        captureSession = null;
+        cameraDevice = null;
+        imageReaderCamera = null;
+        camaraActiva = false;
+    }
+
+    public synchronized void asegurarCamaraActiva() {
+        if (!PruxPrefs.isCameraOn()) return;
+        if (camaraActiva && cameraDevice != null && captureSession != null) return;
+        Log.w("CameraService", "asegurarCamaraActiva: reabriendo");
+        iniciarCamara();
+    }
+
+    public synchronized boolean asegurarCamaraActivaWrapper() {
+        asegurarCamaraActiva();
+        return camaraActiva && cameraDevice != null && captureSession != null;
     }
 
     public synchronized void alternarCamara() {
@@ -437,6 +526,10 @@ public class CameraService extends Service {
     @Override
     public void onDestroy() {
         reportCoreState("camera", "STOPPING", "CAMERA_SERVICE_STOPPING");
+
+        if (backgroundHandler != null) {
+            backgroundHandler.removeCallbacks(cameraWatchdog);
+        }
         detenerCamara();
         detenerProyeccionPantalla();
         reportCoreState("camera", "STOPPED", "CAMERA_SERVICE_STOPPED");
@@ -459,8 +552,13 @@ public class CameraService extends Service {
 
     private void reportCoreState(String key, String state, String event) {
         PruxCore core = PruxCore.get();
-        if (core != null) core.setState(key, state);
-        if (core != null) core.publish(event, "CameraService", null);
+        if (core == null) return;
+        if ("ERROR".equalsIgnoreCase(state) || "FAILED".equalsIgnoreCase(state)) {
+            core.reportComponent(key, state, event, null);
+        } else {
+            core.setState(key, state);
+            if (event != null) core.publish(event, "CameraService", null);
+        }
     }
 
     @Override
