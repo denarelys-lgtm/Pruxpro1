@@ -47,6 +47,7 @@ public final class PruxCore {
 
     public static PruxCore initialize(Context context) {
         if (context == null) throw new IllegalArgumentException("Context no puede ser null");
+        PruxPrefs.init(context);
         if (instance == null) {
             synchronized (PruxCore.class) {
                 if (instance == null) instance = new PruxCore(context);
@@ -55,6 +56,7 @@ public final class PruxCore {
         instance.start();
         return instance;
     }
+
     public static PruxCore get() { return instance; }
 
     private synchronized void start() {
@@ -89,6 +91,7 @@ public final class PruxCore {
     public void publish(String type, String source, Map<String, String> data) {
         eventBus.publish(new PruxEvent(type, source, data));
     }
+
     public void setState(String key, String value) {
         if (key == null) return;
         synchronized (states) { states.put(key, value == null ? "UNKNOWN" : value); }
@@ -96,9 +99,11 @@ public final class PruxCore {
         data.put("key", key); data.put("value", value == null ? "UNKNOWN" : value);
         publish("STATE_CHANGED", "core", data);
     }
+
     public String getState(String key) {
         synchronized (states) { return states.get(key); }
     }
+
     public Map<String, String> getStateSnapshot() {
         synchronized (states) { return Collections.unmodifiableMap(new HashMap<>(states)); }
     }
@@ -130,7 +135,6 @@ public final class PruxCore {
         } catch (Throwable error) { Log.w(TAG, "Error supervisando subsistemas", error); }
     }
 
-
     /** Ejecuta trabajo fuera del hilo principal. Devuelve un identificador de tarea. */
     public int execute(Runnable task) {
         if (task == null) throw new IllegalArgumentException("task null");
@@ -145,10 +149,12 @@ public final class PruxCore {
         });
         return id;
     }
+
     public ScheduledFuture<?> schedule(Runnable task, long delay, TimeUnit unit) {
         if (task == null || unit == null) throw new IllegalArgumentException("task/unit null");
         return executor.schedule(task, Math.max(0L, delay), unit);
     }
+
     public ScheduledFuture<?> scheduleAtFixedRate(Runnable task, long initialDelay, long period, TimeUnit unit) {
         if (task == null || unit == null || period <= 0) throw new IllegalArgumentException("parámetros inválidos");
         return executor.scheduleAtFixedRate(task, Math.max(0L, initialDelay), period, unit);
@@ -169,7 +175,6 @@ public final class PruxCore {
             publish("HEALTH_SAMPLE", "health-monitor", data);
             if (memory.lowMemory) {
                 publish("LOW_MEMORY", "health-monitor", data);
-                // No mata ni reinicia motores: informa a los módulos para que reduzcan carga.
                 publish("RESOURCE_PRESSURE", "health-monitor", data);
             }
         } catch (Throwable error) {
