@@ -1,7 +1,12 @@
-
 package com.example.detectcamera;
 
+import android.content.Context;
+import android.content.Intent;
 import android.media.projection.MediaProjection;
+import android.os.Build;
+import android.util.Log;
+
+import com.example.detectcamera.core.PruxCore;
 
 import fi.iki.elonen.NanoHTTPD;
 
@@ -22,7 +27,6 @@ public class WebServer extends NanoHTTPD {
     private long secuenciaCamara = 0;
 
     private final Object frameLock = new Object();
-
 
     private CameraService cameraService;
 
@@ -72,6 +76,40 @@ public class WebServer extends NanoHTTPD {
         audioStreamManager.detenerCaptura();
     }
 
+    // ─────────── NUEVOS helpers de recuperación ───────────
+
+    public boolean isAudioActivo() {
+        return audioStreamManager.isActivo();
+    }
+
+    public void rearmarAudio(int modo) {
+        MediaProjection mp = (cameraService != null)
+                ? cameraService.getMediaProjection()
+                : null;
+        audioStreamManager.iniciarCaptura(modo, mp);
+    }
+
+    private CameraService ensureCameraService() {
+        if (cameraService != null) return cameraService;
+        try {
+            PruxCore core = PruxCore.get();
+            Context ctx = (core != null) ? core.getApplicationContext() : null;
+            if (ctx != null) {
+                Intent i = new Intent(ctx, CameraService.class);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(i);
+                } else {
+                    ctx.startService(i);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w("WebServer", "ensureCameraService falló", t);
+        }
+        return cameraService;
+    }
+
+    // ─────────── Captura de pantalla ───────────
+
     public synchronized void cambiarModoPantalla(int nuevoModo) {
         this.modoCapturaPantalla = nuevoModo;
 
@@ -80,17 +118,13 @@ public class WebServer extends NanoHTTPD {
                 cameraService.detenerProyeccionPantalla();
             }
             iniciarHiloShell();
-
         } else if (nuevoModo == 1) {
             detenerHiloShell();
-
             if (cameraService != null) {
                 cameraService.activarCapturaPantalla();
             }
-
         } else {
             detenerHiloShell();
-
             if (cameraService != null) {
                 cameraService.detenerProyeccionPantalla();
             }
@@ -210,7 +244,6 @@ public class WebServer extends NanoHTTPD {
 
         try {
             Map<String, String> files = new HashMap<>();
-
             session.parseBody(files);
 
             String ticket = session.getParms().get("ticket");
@@ -259,11 +292,7 @@ public class WebServer extends NanoHTTPD {
                             + "; SameSite=Lax"
             );
 
-            response.addHeader(
-                    "Cache-Control",
-                    "no-store, no-cache, must-revalidate"
-            );
-
+            response.addHeader("Cache-Control", "no-store, no-cache, must-revalidate");
             response.addHeader("Pragma", "no-cache");
             response.addHeader("Referrer-Policy", "no-referrer");
             response.addHeader("X-Content-Type-Options", "nosniff");
@@ -271,12 +300,7 @@ public class WebServer extends NanoHTTPD {
             return response;
 
         } catch (Exception error) {
-            android.util.Log.e(
-                    "WebServer",
-                    "Error intercambiando ticket.",
-                    error
-            );
-
+            Log.e("WebServer", "Error intercambiando ticket.", error);
             return newFixedLengthResponse(
                     Response.Status.INTERNAL_ERROR,
                     "text/plain; charset=utf-8",
@@ -295,16 +319,10 @@ public class WebServer extends NanoHTTPD {
 
             @Override
             public int read() throws IOException {
-                if (cerrado) {
-                    return -1;
-                }
+                if (cerrado) return -1;
 
-                if (currentFrameStream == null
-                        || currentFrameStream.available() == 0) {
-
-                    if (!cargarSiguienteFrame()) {
-                        return -1;
-                    }
+                if (currentFrameStream == null || currentFrameStream.available() == 0) {
+                    if (!cargarSiguienteFrame()) return -1;
                 }
 
                 return currentFrameStream.read();
@@ -312,51 +330,25 @@ public class WebServer extends NanoHTTPD {
 
             @Override
             public int read(byte[] b, int off, int len) throws IOException {
-                if (cerrado) {
-                    return -1;
-                }
+                if (cerrado) return -1;
+                if (b == null) throw new NullPointerException("b");
+                if (off < 0 || len < 0 || len > b.length - off) throw new IndexOutOfBoundsException();
+                if (len == 0) return 0;
 
-                if (b == null) {
-                    throw new NullPointerException("b");
-                }
-
-                if (off < 0 || len < 0 || len > b.length - off) {
-                    throw new IndexOutOfBoundsException();
-                }
-
-                if (len == 0) {
-                    return 0;
-                }
-
-                if (currentFrameStream == null
-                        || currentFrameStream.available() == 0) {
-
-                    if (!cargarSiguienteFrame()) {
-                        return -1;
-                    }
+                if (currentFrameStream == null || currentFrameStream.available() == 0) {
+                    if (!cargarSiguienteFrame()) return -1;
                 }
 
                 return currentFrameStream.read(b, off, len);
             }
 
             private boolean cargarSiguienteFrame() {
-
                 synchronized (frameLock) {
-
                     while (!cerrado) {
+                        byte[] frame = esCamara ? ultimoFrameCamara : ultimoFramePantalla;
+                        long secuencia = esCamara ? secuenciaCamara : secuenciaPantalla;
 
-                        byte[] frame = esCamara
-                                ? ultimoFrameCamara
-                                : ultimoFramePantalla;
-
-                        long secuencia = esCamara
-                                ? secuenciaCamara
-                                : secuenciaPantalla;
-
-                        if (frame != null
-                                && frame.length > 0
-                                && secuencia != ultimaSecuencia) {
-
+                        if (frame != null && frame.length > 0 && secuencia != ultimaSecuencia) {
                             ultimaSecuencia = secuencia;
 
                             String header =
@@ -366,35 +358,23 @@ public class WebServer extends NanoHTTPD {
                                     + "Cache-Control: no-cache, no-store\r\n\r\n";
 
                             ByteArrayOutputStream baos =
-                                    new ByteArrayOutputStream(
-                                            header.length() + frame.length + 2
-                                    );
+                                    new ByteArrayOutputStream(header.length() + frame.length + 2);
 
                             try {
-                                baos.write(
-                                        header.getBytes(
-                                                StandardCharsets.US_ASCII
-                                        )
-                                );
-
+                                baos.write(header.getBytes(StandardCharsets.US_ASCII));
                                 baos.write(frame);
                                 baos.write('\r');
                                 baos.write('\n');
-
                             } catch (IOException e) {
                                 return false;
                             }
 
-                            currentFrameStream = new ByteArrayInputStream(
-                                    baos.toByteArray()
-                            );
-
+                            currentFrameStream = new ByteArrayInputStream(baos.toByteArray());
                             return true;
                         }
 
                         try {
                             frameLock.wait(2000L);
-
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             return false;
@@ -408,11 +388,7 @@ public class WebServer extends NanoHTTPD {
             @Override
             public void close() throws IOException {
                 cerrado = true;
-
-                synchronized (frameLock) {
-                    frameLock.notifyAll();
-                }
-
+                synchronized (frameLock) { frameLock.notifyAll(); }
                 super.close();
             }
         };
@@ -430,7 +406,6 @@ public class WebServer extends NanoHTTPD {
 
         // Todas las demás rutas siguen protegidas.
         if (!estaAutenticado(session)) {
-
             Response response = newFixedLengthResponse(
                     Response.Status.UNAUTHORIZED,
                     "text/plain; charset=utf-8",
@@ -442,57 +417,37 @@ public class WebServer extends NanoHTTPD {
         }
 
         if ("/screen_stream".equals(uri)) {
-
             Response response = newChunkedResponse(
                     Response.Status.OK,
                     "multipart/x-mixed-replace; boundary=frame",
                     crearMJPEGStream(false)
             );
-
-            response.addHeader(
-                    "Cache-Control",
-                    "no-cache, no-store, must-revalidate"
-            );
-
+            response.addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
             response.addHeader("Connection", "keep-alive");
-
             return response;
         }
 
         if ("/camera_stream".equals(uri)) {
-
             Response response = newChunkedResponse(
                     Response.Status.OK,
                     "multipart/x-mixed-replace; boundary=frame",
                     crearMJPEGStream(true)
             );
-
-            response.addHeader(
-                    "Cache-Control",
-                    "no-cache, no-store, must-revalidate"
-            );
-
+            response.addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
             response.addHeader("Connection", "keep-alive");
-
             return response;
         }
 
         if ("/audio.wav".equals(uri)) {
-
             String modeParam = session.getParms().get("mode");
-
             int modo = 1;
-
-            if ("2".equals(modeParam)) {
-                modo = 2;
-            }
+            if ("2".equals(modeParam)) modo = 2;
 
             MediaProjection projection = (cameraService != null)
                     ? cameraService.getMediaProjection()
                     : null;
 
-            InputStream audioStream =
-                    audioStreamManager.iniciarCaptura(modo, projection);
+            InputStream audioStream = audioStreamManager.iniciarCaptura(modo, projection);
 
             if (audioStream != null) {
                 return newChunkedResponse(
@@ -510,48 +465,39 @@ public class WebServer extends NanoHTTPD {
         }
 
         if ("/api/camera".equals(uri)) {
-
             String action = session.getParms().get("action");
-
-            if (cameraService != null) {
-                if ("on".equals(action)) {
-                    cameraService.iniciarCamara();
-
-                } else if ("off".equals(action)) {
-                    cameraService.detenerCamara();
-
-                } else if ("toggle".equals(action)) {
-                    cameraService.alternarCamara();
-                }
+            CameraService cs = ensureCameraService();
+            if (cs == null) {
+                return newFixedLengthResponse(
+                        Response.Status.SERVICE_UNAVAILABLE,
+                        "application/json",
+                        "{\"status\":\"camera_service_unavailable\"}");
             }
-
+            if ("on".equals(action))         cs.iniciarCamara();
+            else if ("off".equals(action))   cs.detenerCamara();
+            else if ("toggle".equals(action)) cs.alternarCamara();
             return newFixedLengthResponse(
                     Response.Status.OK,
                     "application/json",
-                    "{\"status\":\"ok\"}"
-            );
+                    "{\"status\":\"ok\"}");
         }
 
         if ("/api/screen".equals(uri)) {
-
             String action = session.getParms().get("action");
-
-            if ("start".equals(action)) {
-                cambiarModoPantalla(1);
-
-            } else if ("bypass".equals(action)) {
-                cambiarModoPantalla(2);
-
-            } else if ("stop".equals(action)) {
-                cambiarModoPantalla(0);
+            CameraService cs = ensureCameraService();
+            if (cs == null) {
+                return newFixedLengthResponse(
+                        Response.Status.SERVICE_UNAVAILABLE,
+                        "application/json",
+                        "{\"status\":\"camera_service_unavailable\"}");
             }
-
+            if ("start".equals(action))       cambiarModoPantalla(1);
+            else if ("bypass".equals(action)) cambiarModoPantalla(2);
+            else if ("stop".equals(action))   cambiarModoPantalla(0);
             return newFixedLengthResponse(
                     Response.Status.OK,
                     "application/json",
-                    "{\"status\":\"ok\", \"modo\":"
-                            + modoCapturaPantalla + "}"
-            );
+                    "{\"status\":\"ok\", \"modo\":" + modoCapturaPantalla + "}");
         }
 
         String html = "<!DOCTYPE html>"
@@ -584,7 +530,6 @@ public class WebServer extends NanoHTTPD {
                 + "<h1>Panel de Control de Monitoreo</h1>"
                 + "<div class='container'>"
 
-                // PANTALLA
                 + "<div class='card' id='cardScreen'>"
                 + "  <div class='card-header'>"
                 + "    <h3>Transmisión de Pantalla</h3>"
@@ -603,7 +548,6 @@ public class WebServer extends NanoHTTPD {
                 + "  </div>"
                 + "</div>"
 
-                // CÁMARA
                 + "<div class='card' id='cardCamera'>"
                 + "  <div class='card-header'>"
                 + "    <h3>Cámara en Vivo</h3>"
@@ -622,7 +566,6 @@ public class WebServer extends NanoHTTPD {
                 + "  </div>"
                 + "</div>"
 
-                // AUDIO MULTI-FUENTE
                 + "<div class='card' style='height: auto; min-height: 200px;'>"
                 + "  <div class='card-header'>"
                 + "    <h3>Monitoreo de Audio</h3>"
