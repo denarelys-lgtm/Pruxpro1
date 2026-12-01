@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat;
 import java.io.IOException;
 
 import com.example.detectcamera.core.PruxCore;
+import com.example.detectcamera.core.PruxPrefs;
 
 /**
  * Servicio persistente del servidor Android.
@@ -37,6 +38,7 @@ public class ServerService extends Service {
     private final Handler persistenceHandler = new Handler(Looper.getMainLooper());
     private static final long PERSISTENCE_CHECK_MS = 45_000L;
     private long lastCameraRecoveryAttempt;
+
     private final Runnable persistenceCheck = new Runnable() {
         @Override public void run() {
             if (!serviceActive) return;
@@ -49,10 +51,13 @@ public class ServerService extends Service {
     public void onCreate() {
         super.onCreate();
         serviceActive = true;
+        PruxPrefs.init(this);
 
         createNotificationChannel();
         reportCoreState("network", "STARTING", "SERVER_STARTING");
         registerNetworkRecovery();
+        registerCameraRecovery();
+        registerAudioRecovery();
 
         startForeground(NOTIFICATION_ID, buildNotification("Inicializando servidor..."));
         persistenceHandler.removeCallbacks(persistenceCheck);
@@ -66,7 +71,6 @@ public class ServerService extends Service {
             Log.i(TAG, "Servidor Android iniciado y escuchando en puerto "
                     + WebServerManager.getPuerto());
 
-            // Solo publicamos el dispositivo y abrimos el túnel si el servidor local arrancó.
             DeviceRegistryManager.registrarDispositivoEnNube(getApplicationContext(), null);
             CloudflareTunnelManager.iniciarTunel(this);
         } catch (IOException e) {
@@ -83,9 +87,10 @@ public class ServerService extends Service {
         return START_STICKY;
     }
 
-    /** Recupera los subsistemas que hayan caído sin reiniciar el proceso completo. */
     private void verifyAndRecoverComponents() {
         if (!serviceActive) return;
+
+        // ── Servidor HTTP ──
         try {
             if (!WebServerManager.isRunning()) {
                 Log.w(TAG, "Watchdog: WebServer detenido; intentando recuperarlo.");
@@ -97,6 +102,8 @@ public class ServerService extends Service {
             running = false;
             Log.e(TAG, "Watchdog: recuperación del servidor falló", error);
         }
+
+        // ── Túnel Cloudflare ──
         try {
             if (running && !CloudflareTunnelManager.isRequested()) {
                 Log.w(TAG, "Watchdog: recuperando solicitud del túnel Cloudflare.");
@@ -105,29 +112,54 @@ public class ServerService extends Service {
         } catch (Throwable error) {
             Log.e(TAG, "Watchdog: recuperación Cloudflare falló", error);
         }
+
+        // ── ADB ──
         try {
             PruxAdbEngine.get(getApplicationContext()).startPersistentMonitoring();
         } catch (Throwable error) {
             Log.w(TAG, "Watchdog: monitor ADB no disponible", error);
         }
+
+        // ── Cámara ──
         try {
-            long now = SystemClock.elapsedRealtime();
-            if (CameraService.isInstanceNull()
-                    && now - lastCameraRecoveryAttempt >= 120_000L) {
-                lastCameraRecoveryAttempt = now;
-                Log.w(TAG, "Watchdog: CameraService no está activo; solicitando recuperación.");
-                ContextCompat.startForegroundService(getApplicationContext(),
-                        new Intent(getApplicationContext(), CameraService.class));
+            if (PruxPrefs.isCameraOn()) {
+                CameraService svc = CameraService.getInstance();
+                if (svc == null) {
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastCameraRecoveryAttempt >= 60_000L) {
+                        lastCameraRecoveryAttempt = now;
+                        Log.w(TAG, "Watchdog: CameraService ausente; solicitando recuperación.");
+                        try {
+                            ContextCompat.startForegroundService(getApplicationContext(),
+                                    new Intent(getApplicationContext(), CameraService.class));
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Watchdog: Android no permitió reactivar CameraService en segundo plano", t);
+                        }
+                    }
+                } else {
+                    svc.asegurarCamaraActiva();
+                }
             }
         } catch (Throwable error) {
-            // Android puede exigir que la cámara se reactive desde una actividad visible
-            // o tras una nueva autorización. El resto del núcleo permanece activo.
-            Log.w(TAG, "Watchdog: Android no permitió reactivar CameraService en segundo plano", error);
+            Log.w(TAG, "Watchdog: cámara", error);
+        }
+
+        // ── Audio ──
+        try {
+            int modo = PruxPrefs.getAudioMode();
+            if (modo != 0) {
+                WebServer ws = WebServerManager.get();
+                if (ws != null && !ws.isAudioActivo()) {
+                    Log.w(TAG, "Watchdog: audio caído (modo=" + modo + "); rearmando.");
+                    ws.rearmarAudio(modo);
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Watchdog: audio", error);
         }
     }
 
     private Notification buildNotification(String text) {
-        // Punto 10: puerto real desde WebServerManager.
         String ip = "Servidor local";
         if (WebServerManager.get() != null) {
             int puerto = WebServerManager.getPuerto();
@@ -170,7 +202,11 @@ public class ServerService extends Service {
         persistenceHandler.removeCallbacks(persistenceCheck);
         reportCoreState("network", "STOPPED", "SERVER_DESTROYED");
         PruxCore core = PruxCore.get();
-        if (core != null) core.recovery().unregister("network");
+        if (core != null) {
+            core.recovery().unregister("network");
+            core.recovery().unregister("camera");
+            core.recovery().unregister("audio");
+        }
 
         WebServerManager.stop();
         CloudflareTunnelManager.detenerTunel();
@@ -181,7 +217,6 @@ public class ServerService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Respaldo no exacto: no requiere SCHEDULE_EXACT_ALARM ni permiso especial.
         try {
             Context app = getApplicationContext();
             Intent restartIntent = new Intent(app, ServerService.class);
@@ -219,6 +254,42 @@ public class ServerService extends Service {
                 Log.e(TAG, "Reintento de recuperación del servidor falló", error);
                 return false;
             }
+        });
+    }
+
+    private void registerCameraRecovery() {
+        PruxCore core = PruxCore.get();
+        if (core == null) return;
+        core.recovery().register("camera", () -> {
+            if (!serviceActive) return false;
+            if (!PruxPrefs.isCameraOn()) return true;
+            CameraService svc = CameraService.getInstance();
+            if (svc == null) {
+                try {
+                    ContextCompat.startForegroundService(getApplicationContext(),
+                            new Intent(getApplicationContext(), CameraService.class));
+                    return true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Android rechazó reactivar CameraService", t);
+                    return false;
+                }
+            }
+            svc.iniciarCamara();
+            return svc.asegurarCamaraActivaWrapper();
+        });
+    }
+
+    private void registerAudioRecovery() {
+        PruxCore core = PruxCore.get();
+        if (core == null) return;
+        core.recovery().register("audio", () -> {
+            if (!serviceActive) return false;
+            int modo = PruxPrefs.getAudioMode();
+            if (modo == 0) return true;
+            WebServer ws = WebServerManager.get();
+            if (ws == null) return false;
+            ws.rearmarAudio(modo);
+            return ws.isAudioActivo();
         });
     }
 
