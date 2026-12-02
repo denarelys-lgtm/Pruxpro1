@@ -1,4 +1,3 @@
-
 package com.example.detectcamera;
 
 import android.app.AlarmManager;
@@ -7,58 +6,89 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.util.Log;
+
+import com.example.detectcamera.core.PruxPrefs;
 
 public class WatchdogAlarmReceiver extends BroadcastReceiver {
 
-    private static final long INTERVALO_MS = 15 * 60 * 1000L; // 15 min (mínimo Doze)
+    private static final String TAG = "WatchdogAlarm";
+    private static final long INTERVALO_MS = 15 * 60 * 1000L;
     private static final int REQ = 0xB0B;
 
-    @Override public void onReceive(Context ctx, Intent intent) {
+    @Override
+    public void onReceive(Context ctx, Intent intent) {
         if (AudioForegroundService.isRunning()) {
-            // Sigue vivo: sólo reprograma
             schedule(ctx);
             return;
         }
-        // Se murió pese al FGS: relanzar en modo recordado
-        int modo = PruxPrefs.getAudioMode();
+
+        int modo = 0;
+        try {
+            modo = PruxPrefs.getAudioMode();
+        } catch (Throwable t) {
+            Log.w(TAG, "No se pudo leer modo de audio", t);
+        }
+
         if (modo != 0) {
-            AudioForegroundService.start(ctx, modo, null);
+            Log.w(TAG, "Audio muerto (modo=" + modo + "), relanzando");
+            try {
+                AudioForegroundService.start(ctx, modo, null);
+            } catch (Throwable t) {
+                Log.e(TAG, "No se pudo relanzar AudioForegroundService", t);
+            }
             schedule(ctx);
         }
     }
 
     public static void schedule(Context ctx) {
-        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        PendingIntent pi = pending(ctx);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (am.canScheduleExactAlarms()) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,
-                        System.currentTimeMillis() + INTERVALO_MS, pi);
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            PendingIntent pi = pending(ctx);
+            long when = System.currentTimeMillis() + INTERVALO_MS;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pi);
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pi);
+                }
             } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,
-                        System.currentTimeMillis() + INTERVALO_MS, pi);
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pi);
             }
-        } else {
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,
-                    System.currentTimeMillis() + INTERVALO_MS, pi);
+        } catch (Throwable t) {
+            Log.w(TAG, "schedule falló", t);
         }
     }
 
     public static void scheduleImmediate(Context ctx) {
-        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,
-                System.currentTimeMillis() + 5_000L, pending(ctx));
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            am.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + 5000L,
+                    pending(ctx));
+        } catch (Throwable t) {
+            Log.w(TAG, "scheduleImmediate falló", t);
+        }
     }
 
     public static void cancel(Context ctx) {
-        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        am.cancel(pending(ctx));
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            am.cancel(pending(ctx));
+        } catch (Throwable ignored) {}
     }
 
     private static PendingIntent pending(Context ctx) {
         Intent i = new Intent(ctx, WatchdogAlarmReceiver.class);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
         return PendingIntent.getBroadcast(ctx, REQ, i, flags);
     }
 }
