@@ -13,6 +13,7 @@ import android.media.projection.MediaProjectionManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Parcelable;
 import android.os.PowerManager;
 import android.util.Log;
 
@@ -48,12 +49,24 @@ public class AudioForegroundService extends Service {
         Intent i = new Intent(ctx, AudioForegroundService.class)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_MODE, mode);
+
         if (projResult != null) {
-            i.putExtra(EXTRA_PROJ_CODE,
-                    projResult.getIntExtra(KEY_RESULT_CODE, 0));
-            i.putExtra(EXTRA_PROJ_DATA,
-                    projResult.getParcelableExtra(KEY_DATA));
+            int resultCode = projResult.getIntExtra(KEY_RESULT_CODE, 0);
+            i.putExtra(EXTRA_PROJ_CODE, resultCode);
+
+            Parcelable data;
+            if (Build.VERSION.SDK_INT >= 33) {
+                data = projResult.getParcelableExtra(KEY_DATA, Intent.class);
+            } else {
+                @SuppressWarnings("deprecation")
+                Parcelable tmp = projResult.getParcelableExtra(KEY_DATA);
+                data = tmp;
+            }
+            if (data != null) {
+                i.putExtra(EXTRA_PROJ_DATA, data);
+            }
         }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ctx.startForegroundService(i);
         } else {
