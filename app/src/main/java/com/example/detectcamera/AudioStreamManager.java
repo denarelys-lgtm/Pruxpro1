@@ -1,12 +1,11 @@
 package com.example.detectcamera;
 
-import android.media.AudioAttributes;
-import android.media.AudioFormat;
-import android.media.AudioPlaybackCaptureConfiguration;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
+import android.media.*;
 import android.media.projection.MediaProjection;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
 import android.util.Log;
 
 import com.example.detectcamera.core.PruxCore;
@@ -14,270 +13,327 @@ import com.example.detectcamera.core.PruxPrefs;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class AudioStreamManager {
 
     private static final String TAG = "AudioStreamManager";
     private static final int SAMPLE_RATE = 44100;
-    private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO;
-    private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
-    private static final int MAX_ERRORES_CONSECUTIVOS = 5;
+    private static final int CHANNEL = AudioFormat.CHANNEL_IN_MONO;
+    private static final int FORMAT  = AudioFormat.ENCODING_PCM_16BIT;
+    private static final int MAX_ERRORES = 5;
+    private static final long RETRY_INITIAL = 1000L;
+    private static final long RETRY_MAX     = 30000L;
+    private static final long STALL_MS      = 3000L;
+    private static final int  QUEUE_CAP     = 32;   // ~32 * 20ms = 640ms de colchón
 
-    private AudioRecord audioRecord;
-    private volatile boolean isRecording = false;
-    private Thread recordingThread;
-    private PipedOutputStream pipedOutputStream;
+    private static final class Session {
+        final int mode;
+        final MediaProjection projection;
+        final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(QUEUE_CAP);
+        final AudioQueueInputStream input;
+        final AtomicLong ultimoByte = new AtomicLong(System.currentTimeMillis());
 
-    private volatile int ultimoModo = 0;
-    private volatile MediaProjection ultimaProjection;
+        volatile boolean running = true;
+        volatile AudioRecord recorder;
+        volatile Thread thread;
+        volatile ScheduledFuture<?> retry;
+        volatile ScheduledFuture<?> watchdog;
+        volatile int retryCount = 0;
 
-    private final ScheduledExecutorService recoveryExec =
-            Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
-                @Override public Thread newThread(Runnable r) {
-                    Thread t = new Thread(r, "AudioRecovery");
-                    t.setDaemon(true);
-                    return t;
-                }
+        AcousticEchoCanceler aec;
+        NoiseSuppressor ns;
+        AutomaticGainControl agc;
+
+        Session(int mode, MediaProjection projection, AudioQueueInputStream input) {
+            this.mode = mode;
+            this.projection = projection;
+            this.input = input;
+        }
+    }
+
+    private final ScheduledExecutorService exec =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "AudioRecovery");
+                t.setDaemon(true);
+                return t;
             });
 
-    public synchronized InputStream iniciarCaptura(int modo, MediaProjection mediaProjection) {
-        PruxPrefs.init(null == null ? null : null); // no-op safe placeholder avoided
-        if (modo == 0) {
-            detenerCaptura();
+    private volatile Session current;
+
+    public synchronized InputStream iniciarCaptura(int modo, MediaProjection projection) {
+        detenerInterno(false);
+        if (modo == 0) { PruxPrefs.setAudioMode(0); return null; }
+        if (modo != 1 && modo != 2) { PruxPrefs.setAudioMode(0); return null; }
+        if (modo == 2 && (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || projection == null)) {
+            reportarError("AUDIO_INTERNAL_PROJECTION_REQUIRED");
             PruxPrefs.setAudioMode(0);
             return null;
         }
 
-        detenerCaptura();
-
-        ultimoModo = modo;
-        ultimaProjection = mediaProjection;
+        AudioQueueInputStream in = new AudioQueueInputStream(QUEUE_CAP);
+        Session s = new Session(modo, projection, in);
+        current = s;
         PruxPrefs.setAudioMode(modo);
 
-        return abrirCaptura(modo, mediaProjection, true);
+        if (modo == 2 && projection != null) {
+            // Si el sistema revoca el token → no reintentar en bucle
+            projection.registerCallback(new MediaProjection.Callback() {
+                @Override public void onStop() {
+                    reportarError("PROJECTION_REVOKED");
+                    detenerPorRevocacion(s);
+                }
+            }, new Handler(Looper.getMainLooper()));
+        }
+
+        arrancarAudioRecord(s, true);
+        return in;
     }
 
-    private InputStream abrirCaptura(int modo, MediaProjection mp, boolean escribirCabecera) {
-        int minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
-        int bufferSize = Math.max(minBufferSize * 4, 8192);
+    private void arrancarAudioRecord(Session s, boolean primerInicio) {
+        if (s == null || !s.running || current != s) return;
 
+        AudioRecord rec = null;
         try {
-            audioRecord = crearAudioRecord(modo, mp, bufferSize);
-            if (audioRecord == null || audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord no inicializado (modo=" + modo + ")");
-                limpiarAudioRecord();
+            int min = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL, FORMAT);
+            if (min <= 0) min = 8192;
+            int buf = Math.max(min * 4, 8192);
+
+            rec = crearRecord(s, buf);
+            if (rec == null || rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                if (rec != null) try { rec.release(); } catch (Exception ignored) {}
                 reportarError("AUDIO_INIT_FAILED");
-                return null;
+                programarReintento(s);
+                return;
             }
 
-            audioRecord.startRecording();
-            isRecording = true;
+            rec.startRecording();
+            if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                try { rec.stop(); } catch (Exception ignored) {}
+                try { rec.release(); } catch (Exception ignored) {}
+                reportarError("AUDIO_START_FAILED");
+                programarReintento(s);
+                return;
+            }
 
-            pipedOutputStream = new PipedOutputStream();
-            PipedInputStream pipedInputStream =
-                    new PipedInputStream(pipedOutputStream, bufferSize * 2);
+            if (s.mode == 1) {
+                int sid = rec.getAudioSessionId();
+                if (AcousticEchoCanceler.isAvailable())  { s.aec = AcousticEchoCanceler.create(sid);  if (s.aec != null) s.aec.setEnabled(true); }
+                if (NoiseSuppressor.isAvailable())       { s.ns  = NoiseSuppressor.create(sid);       if (s.ns  != null) s.ns.setEnabled(true);  }
+                if (AutomaticGainControl.isAvailable())  { s.agc = AutomaticGainControl.create(sid);  if (s.agc != null) s.agc.setEnabled(true); }
+            }
 
-            final int finalBufferSize = bufferSize;
-            recordingThread = new Thread(
-                    () -> runAudioLoop(finalBufferSize, escribirCabecera),
-                    "AudioStreamThread");
-            recordingThread.start();
+            s.recorder = rec;
+            s.retryCount = 0;
+            s.ultimoByte.set(System.currentTimeMillis());
 
-            return pipedInputStream;
+            final AudioRecord r = rec;
+            final int bsz = buf;
+            Thread t = new Thread(() -> bucleCaptura(s, r, bsz), "AudioStreamThread");
+            s.thread = t;
+            t.start();
 
+            // Watchdog anti-zombi
+            s.watchdog = exec.scheduleWithFixedDelay(() -> {
+                if (!s.running || current != s) return;
+                if (System.currentTimeMillis() - s.ultimoByte.get() > STALL_MS) {
+                    Log.w(TAG, "Audio estancado " + STALL_MS + "ms → reiniciando");
+                    reportarError("AUDIO_STALLED");
+                    // stop() desde otro hilo desbloquea read() colgado
+                    try { if (s.recorder != null) s.recorder.stop(); } catch (Exception ignored) {}
+                }
+            }, 2, 2, TimeUnit.SECONDS);
+
+            Log.i(TAG, "AudioRecord OK, modo=" + s.mode);
+
+        } catch (SecurityException e) {
+            if (rec != null) try { rec.release(); } catch (Exception ignored) {}
+            reportarError("AUDIO_PERMISSION_DENIED");
+            programarReintento(s);
         } catch (Exception e) {
-            Log.e(TAG, "Error iniciando AudioRecord", e);
-            limpiarAudioRecord();
+            if (rec != null) try { rec.release(); } catch (Exception ignored) {}
+            Log.e(TAG, "Error creando AudioRecord", e);
             reportarError("AUDIO_OPEN_EXCEPTION");
-            return null;
+            programarReintento(s);
         }
     }
 
-    private AudioRecord crearAudioRecord(int modo, MediaProjection mp, int bufferSize) {
-        if (modo == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mp != null) {
-            AudioPlaybackCaptureConfiguration config =
-                    new AudioPlaybackCaptureConfiguration.Builder(mp)
+    private AudioRecord crearRecord(Session s, int buf) {
+        if (s.mode == 2) {
+            AudioPlaybackCaptureConfiguration cfg =
+                    new AudioPlaybackCaptureConfiguration.Builder(s.projection)
                             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                             .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
                             .build();
-
-            AudioFormat format = new AudioFormat.Builder()
-                    .setEncoding(AUDIO_FORMAT)
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(CHANNEL_CONFIG)
-                    .build();
-
+            AudioFormat fmt = new AudioFormat.Builder()
+                    .setEncoding(FORMAT).setSampleRate(SAMPLE_RATE).setChannelMask(CHANNEL).build();
             return new AudioRecord.Builder()
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(bufferSize)
-                    .setAudioPlaybackCaptureConfig(config)
-                    .build();
+                    .setAudioFormat(fmt).setBufferSizeInBytes(buf)
+                    .setAudioPlaybackCaptureConfig(cfg).build();
         }
-
-        return new AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize);
+        return new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, CHANNEL, FORMAT, buf);
     }
 
-    private void runAudioLoop(int bufferSize, boolean escribirCabecera) {
-        byte[] buffer = new byte[bufferSize];
-        int erroresConsecutivos = 0;
-        boolean fueErrorAudio = false;
+    private void bucleCaptura(Session s, AudioRecord rec, int bufSize) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+
+        final int FRAME = Math.max(bufSize / 4, 2048); // frames de ~10-20 ms
+        byte[] scratch = new byte[FRAME];
+        int errores = 0;
+        boolean recuperar = false;
 
         try {
-            if (escribirCabecera) {
-                escribirCabeceraWav(pipedOutputStream, SAMPLE_RATE, 1, 16);
-            }
+            while (s.running && current == s && !Thread.currentThread().isInterrupted()) {
+                int n = rec.read(scratch, 0, scratch.length, AudioRecord.READ_BLOCKING);
 
-            while (isRecording && !Thread.currentThread().isInterrupted()) {
-                int bytesRead = audioRecord.read(buffer, 0, buffer.length);
+                if (n > 0) {
+                    errores = 0;
+                    s.ultimoByte.set(System.currentTimeMillis());
 
-                if (bytesRead > 0) {
-                    erroresConsecutivos = 0;
-                    pipedOutputStream.write(buffer, 0, bytesRead);
-                    pipedOutputStream.flush();
-                } else if (bytesRead < 0) {
-                    Log.e(TAG, "AudioRecord.read()=" + bytesRead);
-                    erroresConsecutivos++;
-                    if (erroresConsecutivos >= MAX_ERRORES_CONSECUTIVOS) {
-                        fueErrorAudio = true;
-                        break;
+                    byte[] frame = new byte[n];
+                    System.arraycopy(scratch, 0, frame, 0, n);
+
+                    // oferta no-bloqueante; si llena, drop-oldest
+                    if (!s.queue.offer(frame)) {
+                        s.queue.poll();
+                        s.queue.offer(frame);
                     }
-                    Thread.sleep(200);
+                } else if (n == 0) {
+                    if (++errores >= MAX_ERRORES) { recuperar = true; break; }
+                    Thread.sleep(50L);
                 } else {
-                    Thread.sleep(20);
+                    if (++errores >= MAX_ERRORES) { recuperar = true; break; }
+                    Thread.sleep(200L);
                 }
             }
-        } catch (IOException io) {
-            Log.d(TAG, "Cliente cerró el stream de audio");
-            PruxPrefs.setAudioMode(0);
-            ultimoModo = 0;
-        } catch (InterruptedException ie) {
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            Log.e(TAG, "Hilo de audio caído", e);
-            fueErrorAudio = true;
+            Log.e(TAG, "Fallo en bucle captura", e);
+            reportarError("AUDIO_CAPTURE_LOOP_FAILED");
+            recuperar = true;
         } finally {
-            limpiarAudioRecord();
-            if (fueErrorAudio && ultimoModo != 0 && pipedOutputStream != null) {
-                programarReintento();
-            }
+            liberarRecord(s, rec);
+            if (recuperar && s.running && current == s) programarReintento(s);
         }
     }
 
-    private void limpiarAudioRecord() {
-        if (audioRecord != null) {
-            try { audioRecord.stop(); } catch (Exception ignored) {}
-            try { audioRecord.release(); } catch (Exception ignored) {}
-            audioRecord = null;
-        }
+    private void liberarRecord(Session s, AudioRecord r) {
+        if (r == null) return;
+        if (s.recorder == r) s.recorder = null;
+        try { if (r.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) r.stop(); } catch (Exception ignored) {}
+        try { r.release(); } catch (Exception ignored) {}
     }
 
-    private void programarReintento() {
-        reportarError("AUDIO_DEAD_OBJECT");
-        recoveryExec.schedule(() -> {
+    private synchronized void programarReintento(Session s) {
+        if (s == null || !s.running || current != s) return;
+        if (s.retry != null && !s.retry.isDone()) return;
+
+        long delay = Math.min(RETRY_INITIAL * (1L << Math.min(s.retryCount, 5)), RETRY_MAX);
+        if (s.retryCount > 8) delay = 60_000L; // sondeo lento, no backoff infinito
+        s.retryCount++;
+        reportarError("AUDIO_RECOVERY_SCHEDULED");
+
+        s.retry = exec.schedule(() -> {
             synchronized (AudioStreamManager.this) {
-                if (ultimoModo == 0 || pipedOutputStream == null) return;
-                if (audioRecord != null) return;
-                Log.w(TAG, "Rearmando AudioRecord (modo=" + ultimoModo + ")");
-                reabrirAudioInterno();
+                s.retry = null;
+                if (!s.running || current != s) return;
+                if (s.recorder != null
+                        && s.recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) return;
+                arrancarAudioRecord(s, false);
             }
-        }, 1, TimeUnit.SECONDS);
+        }, delay, TimeUnit.MILLISECONDS);
     }
 
-    private void reabrirAudioInterno() {
-        int modo = ultimoModo;
-        MediaProjection mp = ultimaProjection;
-        int minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
-        int bufferSize = Math.max(minBufferSize * 4, 8192);
-        try {
-            audioRecord = crearAudioRecord(modo, mp, bufferSize);
-            if (audioRecord == null || audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "Rearme falló, AudioRecord no inicializado");
-                limpiarAudioRecord();
-                return;
-            }
-            audioRecord.startRecording();
-            isRecording = true;
-            final int finalBufferSize = bufferSize;
-            recordingThread = new Thread(
-                    () -> runAudioLoop(finalBufferSize, false),
-                    "AudioStreamThread");
-            recordingThread.start();
-        } catch (Exception e) {
-            Log.e(TAG, "reabrirAudioInterno falló", e);
-            limpiarAudioRecord();
-        }
+    private synchronized void detenerPorRevocacion(Session s) {
+        if (s == null || current != s) return;
+        detenerSesion(s);
+        current = null;
+        PruxPrefs.setAudioMode(0);
     }
 
-    private void reportarError(String event) {
-        PruxCore core = PruxCore.get();
-        if (core != null) core.reportComponent("audio", "ERROR", event, null);
+    private void detenerSesion(Session s) {
+        if (s == null) return;
+        s.running = false;
+
+        if (s.retry != null)    { s.retry.cancel(false);    s.retry = null; }
+        if (s.watchdog != null) { s.watchdog.cancel(false); s.watchdog = null; }
+
+        Thread t = s.thread;
+        if (t != null && t != Thread.currentThread()) t.interrupt();
+
+        AudioRecord r = s.recorder; s.recorder = null;
+        if (r != null) {
+            try { if (r.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) r.stop(); } catch (Exception ignored) {}
+            try { r.release(); } catch (Exception ignored) {}
+        }
+        if (s.aec != null) { s.aec.release(); s.aec = null; }
+        if (s.ns  != null) { s.ns.release();  s.ns  = null; }
+        if (s.agc != null) { s.agc.release(); s.agc = null; }
+
+        s.input.closeSilently();
     }
 
-    public synchronized void detenerCaptura() {
-        isRecording = false;
-        ultimoModo = 0;
-        ultimaProjection = null;
-        if (recordingThread != null) {
-            recordingThread.interrupt();
-            recordingThread = null;
-        }
-        limpiarAudioRecord();
-        if (pipedOutputStream != null) {
-            try { pipedOutputStream.close(); } catch (Exception ignored) {}
-            pipedOutputStream = null;
-        }
+    private synchronized void detenerInterno(boolean pref) {
+        Session old = current; current = null;
+        if (old != null) detenerSesion(old);
+        if (pref) PruxPrefs.setAudioMode(0);
     }
+
+    public synchronized void detenerCaptura() { detenerInterno(true); }
 
     public synchronized boolean isActivo() {
-        return isRecording && audioRecord != null
-                && audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
+        Session s = current;
+        if (s == null || !s.running || s.recorder == null) return false;
+        try { return s.recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING; }
+        catch (Exception e) { return false; }
     }
 
-    private void escribirCabeceraWav(OutputStream out, int sampleRate, int channels, int bitsPerSample) throws Exception {
-        byte[] header = new byte[44];
-        long totalDataLen = 0x7fffffffL;
-        long longSampleRate = sampleRate;
-        long byteRate = sampleRate * channels * (bitsPerSample / 8);
+    private void reportarError(String ev) {
+        PruxCore c = PruxCore.get();
+        if (c != null) c.reportComponent("audio", "ERROR", ev, null);
+    }
 
-        header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
-        header[4] = (byte) (totalDataLen & 0xff);
-        header[5] = (byte) ((totalDataLen >> 8) & 0xff);
-        header[6] = (byte) ((totalDataLen >> 16) & 0xff);
-        header[7] = (byte) ((totalDataLen >> 24) & 0xff);
-        header[8] = 'W'; header[9] = 'A'; header[10] = 'V'; header[11] = 'E';
-        header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
-        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;
-        header[20] = 1; header[21] = 0;
-        header[22] = (byte) channels; header[23] = 0;
-        header[24] = (byte) (longSampleRate & 0xff);
-        header[25] = (byte) ((longSampleRate >> 8) & 0xff);
-        header[26] = (byte) ((longSampleRate >> 16) & 0xff);
-        header[27] = (byte) ((longSampleRate >> 24) & 0xff);
-        header[28] = (byte) (byteRate & 0xff);
-        header[29] = (byte) ((byteRate >> 8) & 0xff);
-        header[30] = (byte) ((byteRate >> 16) & 0xff);
-        header[31] = (byte) ((byteRate >> 24) & 0xff);
-        header[32] = (byte) (channels * (bitsPerSample / 8)); header[33] = 0;
-        header[34] = (byte) bitsPerSample; header[35] = 0;
-        header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
-        header[40] = (byte) (totalDataLen & 0xff);
-        header[41] = (byte) ((totalDataLen >> 8) & 0xff);
-        header[42] = (byte) ((totalDataLen >> 16) & 0xff);
-        header[43] = (byte) ((totalDataLen >> 24) & 0xff);
+    // ---------- InputStream respaldado por cola: nunca bloquea al productor ----------
+    public static final class AudioQueueInputStream extends InputStream {
+        private final ArrayBlockingQueue<byte[]> q;
+        private byte[] actual;
+        private int pos;
+        private volatile boolean cerrado;
 
-        out.write(header, 0, 44);
+        AudioQueueInputStream(int cap) { this.q = new ArrayBlockingQueue<>(cap); }
+
+        @Override public int read() throws IOException {
+            byte[] b = new byte[1];
+            int n = read(b, 0, 1);
+            return n <= 0 ? -1 : (b[0] & 0xff);
+        }
+
+        @Override public int read(byte[] dst, int off, int len) throws IOException {
+            if (cerrado) return -1;
+            try {
+                while (actual == null || pos >= actual.length) {
+                    actual = q.poll(1, TimeUnit.SECONDS);
+                    pos = 0;
+                    if (actual == null) {
+                        if (cerrado) return -1;
+                        continue; // timeout: sigue esperando
+                    }
+                }
+                int n = Math.min(len, actual.length - pos);
+                System.arraycopy(actual, pos, dst, off, n);
+                pos += n;
+                return n;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted");
+            }
+        }
+
+        @Override public void close() { cerrado = true; }
+        void closeSilently() { cerrado = true; q.clear(); }
     }
 }
