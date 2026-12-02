@@ -1,6 +1,13 @@
 package com.example.detectcamera;
 
-import android.media.*;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
 import android.media.projection.MediaProjection;
 import android.os.Build;
 import android.os.Handler;
@@ -13,306 +20,435 @@ import com.example.detectcamera.core.PruxPrefs;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.concurrent.*;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class AudioStreamManager {
 
     private static final String TAG = "AudioStreamManager";
     private static final int SAMPLE_RATE = 44100;
-    private static final int CHANNEL = AudioFormat.CHANNEL_IN_MONO;
-    private static final int FORMAT  = AudioFormat.ENCODING_PCM_16BIT;
-    private static final int MAX_ERRORES = 5;
-    private static final long RETRY_INITIAL = 1000L;
-    private static final long RETRY_MAX     = 30000L;
-    private static final long STALL_MS      = 3000L;
-    private static final int  QUEUE_CAP     = 32;   // ~32 * 20ms = 640ms de colchón
+    private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO;
+    private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
+    private static final int MAX_ERRORES_CONSECUTIVOS = 5;
+    private static final long RETRY_INITIAL_MS = 1000L;
+    private static final long RETRY_MAX_MS = 30000L;
+    private static final long STALL_MS = 3000L;
+    private static final int QUEUE_CAP = 32;
 
-    private static final class Session {
+    private static final class CaptureSession {
         final int mode;
         final MediaProjection projection;
-        final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(QUEUE_CAP);
+        final ArrayBlockingQueue<byte[]> queue;
         final AudioQueueInputStream input;
         final AtomicLong ultimoByte = new AtomicLong(System.currentTimeMillis());
 
         volatile boolean running = true;
         volatile AudioRecord recorder;
         volatile Thread thread;
-        volatile ScheduledFuture<?> retry;
-        volatile ScheduledFuture<?> watchdog;
+        volatile ScheduledFuture<?> retryFuture;
+        volatile ScheduledFuture<?> watchdogFuture;
         volatile int retryCount = 0;
 
         AcousticEchoCanceler aec;
         NoiseSuppressor ns;
         AutomaticGainControl agc;
 
-        Session(int mode, MediaProjection projection, AudioQueueInputStream input) {
+        CaptureSession(int mode, MediaProjection projection, AudioQueueInputStream input) {
             this.mode = mode;
             this.projection = projection;
             this.input = input;
+            this.queue = new ArrayBlockingQueue<>(QUEUE_CAP);
         }
     }
 
-    private final ScheduledExecutorService exec =
-            Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "AudioRecovery");
-                t.setDaemon(true);
-                return t;
+    private final ScheduledExecutorService recoveryExec =
+            Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "AudioRecovery");
+                    t.setDaemon(true);
+                    return t;
+                }
             });
 
-    private volatile Session current;
+    private volatile CaptureSession currentSession;
 
-    public synchronized InputStream iniciarCaptura(int modo, MediaProjection projection) {
-        detenerInterno(false);
-        if (modo == 0) { PruxPrefs.setAudioMode(0); return null; }
-        if (modo != 1 && modo != 2) { PruxPrefs.setAudioMode(0); return null; }
-        if (modo == 2 && (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || projection == null)) {
+    public synchronized InputStream iniciarCaptura(int modo, MediaProjection mediaProjection) {
+        detenerCapturaInterno(false);
+
+        if (modo == 0) {
+            PruxPrefs.setAudioMode(0);
+            return null;
+        }
+
+        if (modo != 1 && modo != 2) {
+            Log.e(TAG, "Modo de audio no válido: " + modo);
+            PruxPrefs.setAudioMode(0);
+            return null;
+        }
+
+        if (modo == 2 && (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                || mediaProjection == null)) {
+            Log.e(TAG, "Audio interno requiere Android 10+ y MediaProjection activo");
             reportarError("AUDIO_INTERNAL_PROJECTION_REQUIRED");
             PruxPrefs.setAudioMode(0);
             return null;
         }
 
-        AudioQueueInputStream in = new AudioQueueInputStream(QUEUE_CAP);
-        Session s = new Session(modo, projection, in);
-        current = s;
+        AudioQueueInputStream input = new AudioQueueInputStream(QUEUE_CAP);
+        CaptureSession session = new CaptureSession(modo, mediaProjection, input);
+
+        currentSession = session;
         PruxPrefs.setAudioMode(modo);
 
-        if (modo == 2 && projection != null) {
-            // Si el sistema revoca el token → no reintentar en bucle
-            projection.registerCallback(new MediaProjection.Callback() {
-                @Override public void onStop() {
-                    reportarError("PROJECTION_REVOKED");
-                    detenerPorRevocacion(s);
-                }
-            }, new Handler(Looper.getMainLooper()));
+        if (modo == 2 && mediaProjection != null) {
+            try {
+                mediaProjection.registerCallback(new MediaProjection.Callback() {
+                    @Override
+                    public void onStop() {
+                        reportarError("PROJECTION_REVOKED");
+                        detenerPorRevocacion(session);
+                    }
+                }, new Handler(Looper.getMainLooper()));
+            } catch (Throwable t) {
+                Log.w(TAG, "No se pudo registrar callback de MediaProjection", t);
+            }
         }
 
-        arrancarAudioRecord(s, true);
-        return in;
+        iniciarAudioRecord(session, true);
+        return input;
     }
 
-    private void arrancarAudioRecord(Session s, boolean primerInicio) {
-        if (s == null || !s.running || current != s) return;
+    private void iniciarAudioRecord(CaptureSession session, boolean primerInicio) {
+        if (session == null || !session.running || currentSession != session) {
+            return;
+        }
 
-        AudioRecord rec = null;
+        AudioRecord nuevoRecord = null;
+
         try {
-            int min = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL, FORMAT);
-            if (min <= 0) min = 8192;
-            int buf = Math.max(min * 4, 8192);
+            int minBufferSize = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
+            if (minBufferSize <= 0) minBufferSize = 8192;
+            int bufferSize = Math.max(minBufferSize * 4, 8192);
 
-            rec = crearRecord(s, buf);
-            if (rec == null || rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                if (rec != null) try { rec.release(); } catch (Exception ignored) {}
+            nuevoRecord = crearAudioRecord(session.mode, session.projection, bufferSize);
+
+            if (nuevoRecord == null
+                    || nuevoRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+                if (nuevoRecord != null) {
+                    try { nuevoRecord.release(); } catch (Exception ignored) {}
+                }
+                Log.e(TAG, "AudioRecord no inicializado (modo=" + session.mode + ")");
                 reportarError("AUDIO_INIT_FAILED");
-                programarReintento(s);
+                programarReintento(session);
                 return;
             }
 
-            rec.startRecording();
-            if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-                try { rec.stop(); } catch (Exception ignored) {}
-                try { rec.release(); } catch (Exception ignored) {}
+            nuevoRecord.startRecording();
+
+            if (nuevoRecord.getRecordingState()
+                    != AudioRecord.RECORDSTATE_RECORDING) {
+                try { nuevoRecord.stop(); } catch (Exception ignored) {}
+                try { nuevoRecord.release(); } catch (Exception ignored) {}
                 reportarError("AUDIO_START_FAILED");
-                programarReintento(s);
+                programarReintento(session);
                 return;
             }
 
-            if (s.mode == 1) {
-                int sid = rec.getAudioSessionId();
-                if (AcousticEchoCanceler.isAvailable())  { s.aec = AcousticEchoCanceler.create(sid);  if (s.aec != null) s.aec.setEnabled(true); }
-                if (NoiseSuppressor.isAvailable())       { s.ns  = NoiseSuppressor.create(sid);       if (s.ns  != null) s.ns.setEnabled(true);  }
-                if (AutomaticGainControl.isAvailable())  { s.agc = AutomaticGainControl.create(sid);  if (s.agc != null) s.agc.setEnabled(true); }
+            if (session.mode == 1) {
+                int sid = nuevoRecord.getAudioSessionId();
+                try {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        session.aec = AcousticEchoCanceler.create(sid);
+                        if (session.aec != null) session.aec.setEnabled(true);
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    if (NoiseSuppressor.isAvailable()) {
+                        session.ns = NoiseSuppressor.create(sid);
+                        if (session.ns != null) session.ns.setEnabled(true);
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    if (AutomaticGainControl.isAvailable()) {
+                        session.agc = AutomaticGainControl.create(sid);
+                        if (session.agc != null) session.agc.setEnabled(true);
+                    }
+                } catch (Throwable ignored) {}
             }
 
-            s.recorder = rec;
-            s.retryCount = 0;
-            s.ultimoByte.set(System.currentTimeMillis());
+            session.recorder = nuevoRecord;
+            session.retryCount = 0;
+            session.ultimoByte.set(System.currentTimeMillis());
 
-            final AudioRecord r = rec;
-            final int bsz = buf;
-            Thread t = new Thread(() -> bucleCaptura(s, r, bsz), "AudioStreamThread");
-            s.thread = t;
-            t.start();
+            final AudioRecord recordParaHilo = nuevoRecord;
+            Thread thread = new Thread(
+                    () -> ejecutarBucleAudio(session, recordParaHilo, bufferSize),
+                    "AudioStreamThread");
+            session.thread = thread;
+            thread.start();
 
-            // Watchdog anti-zombi
-            s.watchdog = exec.scheduleWithFixedDelay(() -> {
-                if (!s.running || current != s) return;
-                if (System.currentTimeMillis() - s.ultimoByte.get() > STALL_MS) {
-                    Log.w(TAG, "Audio estancado " + STALL_MS + "ms → reiniciando");
+            session.watchdogFuture = recoveryExec.scheduleWithFixedDelay(() -> {
+                if (!session.running || currentSession != session) return;
+                long ahora = System.currentTimeMillis();
+                if (ahora - session.ultimoByte.get() > STALL_MS) {
+                    Log.w(TAG, "Audio estancado " + STALL_MS + "ms, reiniciando");
                     reportarError("AUDIO_STALLED");
-                    // stop() desde otro hilo desbloquea read() colgado
-                    try { if (s.recorder != null) s.recorder.stop(); } catch (Exception ignored) {}
+                    try {
+                        if (session.recorder != null) session.recorder.stop();
+                    } catch (Throwable ignored) {}
                 }
             }, 2, 2, TimeUnit.SECONDS);
 
-            Log.i(TAG, "AudioRecord OK, modo=" + s.mode);
+            Log.i(TAG, "AudioRecord activo, modo=" + session.mode);
 
         } catch (SecurityException e) {
-            if (rec != null) try { rec.release(); } catch (Exception ignored) {}
+            if (nuevoRecord != null) {
+                try { nuevoRecord.release(); } catch (Exception ignored) {}
+            }
+            Log.e(TAG, "Permiso de micrófono no disponible", e);
             reportarError("AUDIO_PERMISSION_DENIED");
-            programarReintento(s);
+            programarReintento(session);
+
         } catch (Exception e) {
-            if (rec != null) try { rec.release(); } catch (Exception ignored) {}
-            Log.e(TAG, "Error creando AudioRecord", e);
+            if (nuevoRecord != null) {
+                try { nuevoRecord.release(); } catch (Exception ignored) {}
+            }
+            Log.e(TAG, "Error creando/iniciando AudioRecord", e);
             reportarError("AUDIO_OPEN_EXCEPTION");
-            programarReintento(s);
+            programarReintento(session);
         }
     }
 
-    private AudioRecord crearRecord(Session s, int buf) {
-        if (s.mode == 2) {
-            AudioPlaybackCaptureConfiguration cfg =
-                    new AudioPlaybackCaptureConfiguration.Builder(s.projection)
+    private AudioRecord crearAudioRecord(int modo, MediaProjection projection, int bufferSize) {
+        if (modo == 2) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || projection == null) {
+                return null;
+            }
+
+            AudioPlaybackCaptureConfiguration config =
+                    new AudioPlaybackCaptureConfiguration.Builder(projection)
                             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                             .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                             .addMatchingUsage(AudioAttributes.USAGE_GAME)
                             .build();
-            AudioFormat fmt = new AudioFormat.Builder()
-                    .setEncoding(FORMAT).setSampleRate(SAMPLE_RATE).setChannelMask(CHANNEL).build();
+
+            AudioFormat format = new AudioFormat.Builder()
+                    .setEncoding(AUDIO_FORMAT)
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(CHANNEL_CONFIG)
+                    .build();
+
             return new AudioRecord.Builder()
-                    .setAudioFormat(fmt).setBufferSizeInBytes(buf)
-                    .setAudioPlaybackCaptureConfig(cfg).build();
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferSize)
+                    .setAudioPlaybackCaptureConfig(config)
+                    .build();
         }
-        return new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, CHANNEL, FORMAT, buf);
+
+        return new AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE,
+                CHANNEL_CONFIG,
+                AUDIO_FORMAT,
+                bufferSize);
     }
 
-    private void bucleCaptura(Session s, AudioRecord rec, int bufSize) {
+    private void ejecutarBucleAudio(CaptureSession session, AudioRecord record, int bufferSize) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
 
-        final int FRAME = Math.max(bufSize / 4, 2048); // frames de ~10-20 ms
+        final int FRAME = Math.max(bufferSize / 4, 2048);
         byte[] scratch = new byte[FRAME];
-        int errores = 0;
+        int erroresConsecutivos = 0;
         boolean recuperar = false;
 
         try {
-            while (s.running && current == s && !Thread.currentThread().isInterrupted()) {
-                int n = rec.read(scratch, 0, scratch.length, AudioRecord.READ_BLOCKING);
+            while (session.running
+                    && currentSession == session
+                    && !Thread.currentThread().isInterrupted()) {
 
-                if (n > 0) {
-                    errores = 0;
-                    s.ultimoByte.set(System.currentTimeMillis());
+                int bytesRead = record.read(scratch, 0, scratch.length, AudioRecord.READ_BLOCKING);
 
-                    byte[] frame = new byte[n];
-                    System.arraycopy(scratch, 0, frame, 0, n);
+                if (bytesRead > 0) {
+                    erroresConsecutivos = 0;
+                    session.ultimoByte.set(System.currentTimeMillis());
 
-                    // oferta no-bloqueante; si llena, drop-oldest
-                    if (!s.queue.offer(frame)) {
-                        s.queue.poll();
-                        s.queue.offer(frame);
+                    byte[] frame = new byte[bytesRead];
+                    System.arraycopy(scratch, 0, frame, 0, bytesRead);
+
+                    if (!session.queue.offer(frame)) {
+                        session.queue.poll();
+                        session.queue.offer(frame);
                     }
-                } else if (n == 0) {
-                    if (++errores >= MAX_ERRORES) { recuperar = true; break; }
+
+                } else if (bytesRead == 0) {
+                    if (++erroresConsecutivos >= MAX_ERRORES_CONSECUTIVOS) {
+                        recuperar = true;
+                        break;
+                    }
                     Thread.sleep(50L);
                 } else {
-                    if (++errores >= MAX_ERRORES) { recuperar = true; break; }
+                    if (++erroresConsecutivos >= MAX_ERRORES_CONSECUTIVOS) {
+                        recuperar = true;
+                        break;
+                    }
                     Thread.sleep(200L);
                 }
             }
+
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+
         } catch (Exception e) {
-            Log.e(TAG, "Fallo en bucle captura", e);
+            Log.e(TAG, "Error en hilo de captura", e);
             reportarError("AUDIO_CAPTURE_LOOP_FAILED");
             recuperar = true;
+
         } finally {
-            liberarRecord(s, rec);
-            if (recuperar && s.running && current == s) programarReintento(s);
+            liberarAudioRecord(session, record);
+            if (recuperar && session.running && currentSession == session) {
+                programarReintento(session);
+            }
         }
     }
 
-    private void liberarRecord(Session s, AudioRecord r) {
-        if (r == null) return;
-        if (s.recorder == r) s.recorder = null;
-        try { if (r.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) r.stop(); } catch (Exception ignored) {}
-        try { r.release(); } catch (Exception ignored) {}
+    private void liberarAudioRecord(CaptureSession session, AudioRecord record) {
+        if (record == null) return;
+        if (session.recorder == record) session.recorder = null;
+        try {
+            if (record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop();
+            }
+        } catch (Throwable ignored) {}
+        try { record.release(); } catch (Throwable ignored) {}
     }
 
-    private synchronized void programarReintento(Session s) {
-        if (s == null || !s.running || current != s) return;
-        if (s.retry != null && !s.retry.isDone()) return;
+    private synchronized void programarReintento(CaptureSession session) {
+        if (session == null || !session.running || currentSession != session) return;
+        if (session.retryFuture != null && !session.retryFuture.isDone()) return;
 
-        long delay = Math.min(RETRY_INITIAL * (1L << Math.min(s.retryCount, 5)), RETRY_MAX);
-        if (s.retryCount > 8) delay = 60_000L; // sondeo lento, no backoff infinito
-        s.retryCount++;
+        int exponent = Math.min(session.retryCount, 5);
+        long delay = Math.min(RETRY_INITIAL_MS * (1L << exponent), RETRY_MAX_MS);
+        if (session.retryCount > 8) delay = 60_000L;
+        session.retryCount++;
+
+        Log.w(TAG, "Reintentando AudioRecord en " + delay + "ms (intento " + session.retryCount + ")");
         reportarError("AUDIO_RECOVERY_SCHEDULED");
 
-        s.retry = exec.schedule(() -> {
+        session.retryFuture = recoveryExec.schedule(() -> {
             synchronized (AudioStreamManager.this) {
-                s.retry = null;
-                if (!s.running || current != s) return;
-                if (s.recorder != null
-                        && s.recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) return;
-                arrancarAudioRecord(s, false);
+                session.retryFuture = null;
+                if (!session.running || currentSession != session) return;
+                if (session.recorder != null
+                        && session.recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    return;
+                }
+                iniciarAudioRecord(session, false);
             }
         }, delay, TimeUnit.MILLISECONDS);
     }
 
-    private synchronized void detenerPorRevocacion(Session s) {
-        if (s == null || current != s) return;
-        detenerSesion(s);
-        current = null;
+    private synchronized void detenerPorRevocacion(CaptureSession session) {
+        if (session == null || currentSession != session) return;
+        detenerSesion(session);
+        currentSession = null;
         PruxPrefs.setAudioMode(0);
     }
 
-    private void detenerSesion(Session s) {
-        if (s == null) return;
-        s.running = false;
+    private void detenerSesion(CaptureSession session) {
+        if (session == null) return;
+        session.running = false;
 
-        if (s.retry != null)    { s.retry.cancel(false);    s.retry = null; }
-        if (s.watchdog != null) { s.watchdog.cancel(false); s.watchdog = null; }
-
-        Thread t = s.thread;
-        if (t != null && t != Thread.currentThread()) t.interrupt();
-
-        AudioRecord r = s.recorder; s.recorder = null;
-        if (r != null) {
-            try { if (r.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) r.stop(); } catch (Exception ignored) {}
-            try { r.release(); } catch (Exception ignored) {}
+        if (session.retryFuture != null) {
+            session.retryFuture.cancel(false);
+            session.retryFuture = null;
         }
-        if (s.aec != null) { s.aec.release(); s.aec = null; }
-        if (s.ns  != null) { s.ns.release();  s.ns  = null; }
-        if (s.agc != null) { s.agc.release(); s.agc = null; }
+        if (session.watchdogFuture != null) {
+            session.watchdogFuture.cancel(false);
+            session.watchdogFuture = null;
+        }
 
-        s.input.closeSilently();
+        Thread thread = session.thread;
+        if (thread != null && thread != Thread.currentThread()) {
+            thread.interrupt();
+        }
+
+        AudioRecord record = session.recorder;
+        session.recorder = null;
+
+        if (record != null) {
+            try {
+                if (record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    record.stop();
+                }
+            } catch (Throwable ignored) {}
+            try { record.release(); } catch (Throwable ignored) {}
+        }
+
+        try { if (session.aec != null) session.aec.release(); } catch (Throwable ignored) {}
+        try { if (session.ns != null) session.ns.release(); } catch (Throwable ignored) {}
+        try { if (session.agc != null) session.agc.release(); } catch (Throwable ignored) {}
+        session.aec = null;
+        session.ns = null;
+        session.agc = null;
+
+        session.input.closeSilently();
     }
 
-    private synchronized void detenerInterno(boolean pref) {
-        Session old = current; current = null;
+    private synchronized void detenerCapturaInterno(boolean actualizarPreferencia) {
+        CaptureSession old = currentSession;
+        currentSession = null;
         if (old != null) detenerSesion(old);
-        if (pref) PruxPrefs.setAudioMode(0);
+        if (actualizarPreferencia) PruxPrefs.setAudioMode(0);
     }
 
-    public synchronized void detenerCaptura() { detenerInterno(true); }
+    public synchronized void detenerCaptura() {
+        detenerCapturaInterno(true);
+    }
 
     public synchronized boolean isActivo() {
-        Session s = current;
-        if (s == null || !s.running || s.recorder == null) return false;
-        try { return s.recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING; }
-        catch (Exception e) { return false; }
+        CaptureSession session = currentSession;
+        if (session == null || !session.running || session.recorder == null) return false;
+        try {
+            return session.recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
-    private void reportarError(String ev) {
-        PruxCore c = PruxCore.get();
-        if (c != null) c.reportComponent("audio", "ERROR", ev, null);
+    private void reportarError(String event) {
+        try {
+            PruxCore core = PruxCore.get();
+            if (core != null) core.reportComponent("audio", "ERROR", event, null);
+        } catch (Throwable ignored) {}
     }
 
-    // ---------- InputStream respaldado por cola: nunca bloquea al productor ----------
     public static final class AudioQueueInputStream extends InputStream {
         private final ArrayBlockingQueue<byte[]> q;
         private byte[] actual;
         private int pos;
         private volatile boolean cerrado;
 
-        AudioQueueInputStream(int cap) { this.q = new ArrayBlockingQueue<>(cap); }
+        AudioQueueInputStream(int cap) {
+            this.q = new ArrayBlockingQueue<>(cap);
+        }
 
-        @Override public int read() throws IOException {
+        @Override
+        public int read() throws IOException {
             byte[] b = new byte[1];
             int n = read(b, 0, 1);
             return n <= 0 ? -1 : (b[0] & 0xff);
         }
 
-        @Override public int read(byte[] dst, int off, int len) throws IOException {
+        @Override
+        public int read(byte[] dst, int off, int len) throws IOException {
             if (cerrado) return -1;
             try {
                 while (actual == null || pos >= actual.length) {
@@ -320,7 +456,7 @@ public class AudioStreamManager {
                     pos = 0;
                     if (actual == null) {
                         if (cerrado) return -1;
-                        continue; // timeout: sigue esperando
+                        continue;
                     }
                 }
                 int n = Math.min(len, actual.length - pos);
@@ -333,7 +469,14 @@ public class AudioStreamManager {
             }
         }
 
-        @Override public void close() { cerrado = true; }
-        void closeSilently() { cerrado = true; q.clear(); }
+        @Override
+        public void close() {
+            cerrado = true;
+        }
+
+        void closeSilently() {
+            cerrado = true;
+            q.clear();
+        }
     }
 }
