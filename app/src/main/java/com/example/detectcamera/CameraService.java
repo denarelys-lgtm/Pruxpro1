@@ -139,6 +139,11 @@ public class CameraService extends Service {
         return instance;
     }
 
+    /** Instancia viva del servicio, usada por las órdenes HTTP del panel web. */
+    public static synchronized CameraService peekInstance() {
+        return instance;
+    }
+
     // =========================================================
     // LIFECYCLE
     // =========================================================
@@ -242,6 +247,29 @@ public class CameraService extends Service {
         }
 
         actualizarNotificacionYServicio(esProyeccion);
+
+        // Las órdenes del panel web se procesan dentro del servicio. No se
+        // intenta arrancar CameraService y usarlo sin esperar a onCreate().
+        if (intent != null && intent.getAction() != null
+                && intent.getAction().startsWith("PRUX_WEB_")) {
+            String action = intent.getAction();
+            if ("PRUX_WEB_CAMERA_ON".equals(action)) {
+                iniciarCamara();
+            } else if ("PRUX_WEB_CAMERA_OFF".equals(action)) {
+                detenerCamara();
+            } else if ("PRUX_WEB_CAMERA_TOGGLE".equals(action)) {
+                alternarCamara();
+            } else if ("PRUX_WEB_SCREEN_START".equals(action)) {
+                if (webServer != null) webServer.cambiarModoPantalla(1);
+                else activarCapturaPantalla();
+            } else if ("PRUX_WEB_SCREEN_BYPASS".equals(action)) {
+                if (webServer != null) webServer.cambiarModoPantalla(2);
+                else activarCapturaPantalla();
+            } else if ("PRUX_WEB_SCREEN_STOP".equals(action)) {
+                if (webServer != null) webServer.cambiarModoPantalla(0);
+                else detenerProyeccionPantalla();
+            }
+        }
 
         if (esProyeccion) {
             cancelarNotificacionSolicitudProyeccion();
