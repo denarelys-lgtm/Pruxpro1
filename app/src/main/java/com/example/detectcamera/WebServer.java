@@ -90,22 +90,45 @@ public class WebServer extends NanoHTTPD {
     }
 
     private CameraService ensureCameraService() {
-        if (cameraService != null) return cameraService;
-        try {
-            PruxCore core = PruxCore.get();
-            Context ctx = (core != null) ? core.getApplicationContext() : null;
-            if (ctx != null) {
-                Intent i = new Intent(ctx, CameraService.class);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    ctx.startForegroundService(i);
-                } else {
-                    ctx.startService(i);
-                }
-            }
-        } catch (Throwable t) {
-            Log.w("WebServer", "ensureCameraService falló", t);
+        CameraService live = CameraService.peekInstance();
+        if (live != null) {
+            cameraService = live;
+            return live;
         }
         return cameraService;
+    }
+
+    /**
+     * Ejecuta una orden aun si CameraService está siendo creado. La orden viaja
+     * en el Intent y se procesa desde onStartCommand, nunca sobre una instancia null.
+     */
+    private boolean enviarAccionServicio(String action) {
+        try {
+            CameraService live = ensureCameraService();
+            if (live != null) {
+                if ("PRUX_WEB_CAMERA_ON".equals(action)) live.iniciarCamara();
+                else if ("PRUX_WEB_CAMERA_OFF".equals(action)) live.detenerCamara();
+                else if ("PRUX_WEB_CAMERA_TOGGLE".equals(action)) live.alternarCamara();
+                else if ("PRUX_WEB_SCREEN_START".equals(action)) cambiarModoPantalla(1);
+                else if ("PRUX_WEB_SCREEN_BYPASS".equals(action)) cambiarModoPantalla(2);
+                else if ("PRUX_WEB_SCREEN_STOP".equals(action)) cambiarModoPantalla(0);
+                return true;
+            }
+            PruxCore core = PruxCore.get();
+            Context ctx = core != null ? core.getApplicationContext() : null;
+            if (ctx == null) return false;
+            Intent intent = new Intent(ctx, CameraService.class);
+            intent.setAction(action);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(intent);
+            } else {
+                ctx.startService(intent);
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.e("WebServer", "No se pudo enviar acción al servicio: " + action, t);
+            return false;
+        }
     }
 
     // ─────────── Captura de pantalla ───────────
@@ -443,16 +466,35 @@ public class WebServer extends NanoHTTPD {
             int modo = 1;
             if ("2".equals(modeParam)) modo = 2;
 
-            MediaProjection projection = (cameraService != null)
-                    ? cameraService.getMediaProjection()
+            PruxCore audioCore = PruxCore.get();
+            Context audioContext = audioCore != null ? audioCore.getApplicationContext() : null;
+            if (modo == 1 && audioContext != null
+                    && androidx.core.content.ContextCompat.checkSelfPermission(
+                    audioContext, android.Manifest.permission.RECORD_AUDIO)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return newFixedLengthResponse(
+                        Response.Status.FORBIDDEN,
+                        "application/json; charset=utf-8",
+                        "{\"status\":\"microphone_permission_required\",\"message\":\"Concede el permiso de micrófono a PRUXPRO desde Android.\"}");
+            }
+
+            CameraService activeService = ensureCameraService();
+            MediaProjection projection = activeService != null
+                    ? activeService.getMediaProjection()
                     : null;
 
+            if (modo == 2 && projection == null) {
+                return newFixedLengthResponse(
+                        Response.Status.CONFLICT,
+                        "application/json; charset=utf-8",
+                        "{\"status\":\"projection_required\",\"message\":\"Primero inicia la transmisión de pantalla y acepta el permiso de captura en el teléfono.\"}");
+            }
             InputStream audioStream = audioStreamManager.iniciarCaptura(modo, projection);
 
             if (audioStream != null) {
                 return newChunkedResponse(
                         Response.Status.OK,
-                        "audio/wav",
+                        "application/octet-stream",
                         audioStream
                 );
             }
@@ -466,38 +508,30 @@ public class WebServer extends NanoHTTPD {
 
         if ("/api/camera".equals(uri)) {
             String action = session.getParms().get("action");
-            CameraService cs = ensureCameraService();
-            if (cs == null) {
-                return newFixedLengthResponse(
-                        Response.Status.SERVICE_UNAVAILABLE,
-                        "application/json",
-                        "{\"status\":\"camera_service_unavailable\"}");
-            }
-            if ("on".equals(action))         cs.iniciarCamara();
-            else if ("off".equals(action))   cs.detenerCamara();
-            else if ("toggle".equals(action)) cs.alternarCamara();
+            String serviceAction;
+            if ("on".equals(action)) serviceAction = "PRUX_WEB_CAMERA_ON";
+            else if ("off".equals(action)) serviceAction = "PRUX_WEB_CAMERA_OFF";
+            else if ("toggle".equals(action)) serviceAction = "PRUX_WEB_CAMERA_TOGGLE";
+            else return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json", "{\"status\":\"invalid_action\"}");
+            boolean accepted = enviarAccionServicio(serviceAction);
             return newFixedLengthResponse(
-                    Response.Status.OK,
+                    accepted ? Response.Status.OK : Response.Status.SERVICE_UNAVAILABLE,
                     "application/json",
-                    "{\"status\":\"ok\"}");
+                    accepted ? "{\"status\":\"accepted\"}" : "{\"status\":\"service_unavailable\"}");
         }
 
         if ("/api/screen".equals(uri)) {
             String action = session.getParms().get("action");
-            CameraService cs = ensureCameraService();
-            if (cs == null) {
-                return newFixedLengthResponse(
-                        Response.Status.SERVICE_UNAVAILABLE,
-                        "application/json",
-                        "{\"status\":\"camera_service_unavailable\"}");
-            }
-            if ("start".equals(action))       cambiarModoPantalla(1);
-            else if ("bypass".equals(action)) cambiarModoPantalla(2);
-            else if ("stop".equals(action))   cambiarModoPantalla(0);
+            String serviceAction;
+            if ("start".equals(action)) serviceAction = "PRUX_WEB_SCREEN_START";
+            else if ("bypass".equals(action)) serviceAction = "PRUX_WEB_SCREEN_BYPASS";
+            else if ("stop".equals(action)) serviceAction = "PRUX_WEB_SCREEN_STOP";
+            else return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json", "{\"status\":\"invalid_action\"}");
+            boolean accepted = enviarAccionServicio(serviceAction);
             return newFixedLengthResponse(
-                    Response.Status.OK,
+                    accepted ? Response.Status.OK : Response.Status.SERVICE_UNAVAILABLE,
                     "application/json",
-                    "{\"status\":\"ok\", \"modo\":" + modoCapturaPantalla + "}");
+                    accepted ? "{\"status\":\"accepted\",\"note\":\"Si Android pide permiso, confirma la captura en el teléfono.\"}" : "{\"status\":\"service_unavailable\"}");
         }
 
         String html = "<!DOCTYPE html>"
@@ -542,9 +576,9 @@ public class WebServer extends NanoHTTPD {
                 + "    <img id='screenImg' class='stream' src='/screen_stream' alt='Esperando...'>"
                 + "  </div>"
                 + "  <div style='margin-top: 8px; display: flex; justify-content: center; gap: 4px;'>"
-                + "    <button class='btn-on' onclick=\"fetch('/api/screen?action=start')\">Modo Normal</button>"
-                + "    <button class='btn-bypass' onclick=\"fetch('/api/screen?action=bypass')\">⚡ Bypass Secure</button>"
-                + "    <button class='btn-off' onclick=\"fetch('/api/screen?action=stop')\">Detener</button>"
+                + "    <button class='btn-on' onclick=\"comando('/api/screen?action=start')\">Modo Normal</button>"
+                + "    <button class='btn-bypass' onclick=\"comando('/api/screen?action=bypass')\">⚡ Bypass Secure</button>"
+                + "    <button class='btn-off' onclick=\"comando('/api/screen?action=stop')\">Detener</button>"
                 + "  </div>"
                 + "</div>"
 
@@ -560,9 +594,9 @@ public class WebServer extends NanoHTTPD {
                 + "    <img id='cameraImg' class='stream' src='/camera_stream' alt='Apagada'>"
                 + "  </div>"
                 + "  <div style='margin-top: 8px;'>"
-                + "    <button class='btn-on' onclick=\"fetch('/api/camera?action=on')\">Encender</button>"
-                + "    <button class='btn-off' onclick=\"fetch('/api/camera?action=off')\">Apagar</button>"
-                + "    <button class='btn-toggle' onclick=\"fetch('/api/camera?action=toggle')\">Cambiar</button>"
+                + "    <button class='btn-on' onclick=\"comando('/api/camera?action=on')\">Encender</button>"
+                + "    <button class='btn-off' onclick=\"comando('/api/camera?action=off')\">Apagar</button>"
+                + "    <button class='btn-toggle' onclick=\"comando('/api/camera?action=toggle')\">Cambiar</button>"
                 + "  </div>"
                 + "</div>"
 
@@ -598,6 +632,13 @@ public class WebServer extends NanoHTTPD {
                 + "      if (document.exitFullscreen) document.exitFullscreen();"
                 + "    }"
                 + "  }"
+                + "  async function comando(url) {"
+                + "    try { const r = await fetch(url, { cache: 'no-store' }); const t = await r.text();"
+                + "      if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + t);"
+                + "      if (t.indexOf('projection_required') >= 0) throw new Error('Autoriza primero la captura de pantalla en el teléfono.');"
+                + "      return t;"
+                + "    } catch (e) { console.error(e); alert('PRUX: ' + e.message); }"
+                + "  }"
 
                 + "  async function toggleAudio(modoDeseado) {"
                 + "    if (listeningMode === modoDeseado) {"
@@ -608,6 +649,7 @@ public class WebServer extends NanoHTTPD {
 
                 + "    listeningMode = modoDeseado;"
                 + "    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });"
+                + "    try { await audioCtx.resume(); } catch (e) {}"
                 + "    controller = new AbortController();"
 
                 + "    var btnMic = document.getElementById('btnMic');"
@@ -624,22 +666,20 @@ public class WebServer extends NanoHTTPD {
 
                 + "    try {"
                 + "      const response = await fetch('/audio.wav?mode=' + modoDeseado + '&t=' + Date.now(), { signal: controller.signal });"
+                + "      if (!response.ok) { const detail = await response.text(); throw new Error('HTTP ' + response.status + ': ' + detail); }"
                 + "      const reader = response.body.getReader();"
                 + "      let nextTime = 0;"
-                + "      let headerSkipped = false;"
+                + "      let pendingByte = null;"
 
                 + "      while (listeningMode !== 0) {"
                 + "        const { done, value } = await reader.read();"
                 + "        if (done) break;"
 
-                + "        let rawBytes = value;"
-                + "        if (!headerSkipped) {"
-                + "          if (rawBytes.length > 44) {"
-                + "            rawBytes = rawBytes.slice(44);"
-                + "            headerSkipped = true;"
-                + "          } else continue;"
+                + "        let rawBytes = value; // AudioStreamManager entrega PCM16 crudo, sin cabecera WAV."
+                + "        if (pendingByte !== null) {"
+                + "          const joined = new Uint8Array(rawBytes.length + 1); joined[0] = pendingByte; joined.set(rawBytes, 1); rawBytes = joined; pendingByte = null;"
                 + "        }"
-
+                + "        if ((rawBytes.byteLength & 1) !== 0) { pendingByte = rawBytes[rawBytes.byteLength - 1]; rawBytes = rawBytes.subarray(0, rawBytes.byteLength - 1); }"
                 + "        let pcm16 = new Int16Array(rawBytes.buffer, rawBytes.byteOffset, Math.floor(rawBytes.byteLength / 2));"
                 + "        if (pcm16.length === 0) continue;"
 
