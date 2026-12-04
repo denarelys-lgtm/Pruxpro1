@@ -34,6 +34,9 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Base64;
 import java.util.Date;
 
+import io.github.muntashirakon.adb.AbsAdbConnectionManager;
+import io.github.muntashirakon.adb.AdbKeyPair;
+
 /**
  * PruxAdbConnectionManager: Genera identidad RSA + X.509 para ADB sin Root.
  */
@@ -104,21 +107,21 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         this.certificate = ct;
     }
 
-    @NonNull @Override protected PrivateKey getPrivateKey() { return privateKey; }
-
-    @NonNull @Override protected Certificate getCertificate() { return certificate; }
+    // ---- API que exige la librería AbsAdbConnectionManager ----
 
     @NonNull
-    private String generateHostString(String deviceName) {
-        return "Prux";
+    @Override
+    protected AdbKeyPair getAdbKeyPair() {
+        return new AdbKeyPair(privateKey, certificate);
     }
 
-    @NonNull @Override
+    @NonNull
+    @Override
     protected String getDeviceName() {
         return "Prux-ADB-Host";
     }
 
-    // ---------- Persistencia ----------
+    // ---- Persistencia ----
 
     private static File certFile(Context ctx) { return new File(ctx.getFilesDir(), CERT_FILE); }
     private static File keyFile(Context ctx)  { return new File(ctx.getFilesDir(), KEY_FILE); }
@@ -131,7 +134,7 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
                 ctx,
                 keyFile(ctx),
                 masterKey,
-                EncryptedFile.FileEncryptionScheme.AES256_HMAC)
+                EncryptedFile.FileEncryptionScheme.AES256_SIV)
                 .build();
     }
 
