@@ -13,249 +13,473 @@ import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.ImageFormat;
 import android.hardware.camera2.CameraCaptureSession;
-// import java.util.Collections (asegúrate de tenerlo o usar List.of en Java 11+) -> import java.util.List; List.empty(); // Fallback seguro.
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.util.Log;
+import android.view.Surface;
+import android.widget.Toast;
+import androidx.annotation.NonNull;
+import com.example.detectcamera.core.PruxCore;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.Enumeration;
 
 public class CameraService extends Service {
 
     private static final String CHANNEL_ID = "CameraServiceChannel";
+    private static final String PROJECTION_CHANNEL_ID = "ProjectionPromptChannel";
     private static final int NOTIFICATION_ID = 1;
-    
-    // --- Threads Críticos ---
-    private HandlerThread backgroundThread; 
-    private Handler backgroundHandler; 
-    
-    /** WATCHDOG AGRESIVO: Revisa cada 3 segundos si la cámara sigue viva */
-    private HandlerThread watchdogThread = new HandlerThread("WatchDogHighPriority"); 
-    private Handler watchdogHandler = null; 
+    private static final int PROJECTION_NOTIF_ID = 99;
+    private static final int PUERTO_WEB = 8080;
 
-    public boolean camaraActiva = false; 
-    public volatile boolean needsRecoveryCheck = false; 
+    private static CameraService instance;
+
+    private WebServer webServer;
+    private ScreenCaptureController screenCaptureController;
+    private MediaProjection activeMediaProjection;
+
+    private HandlerThread backgroundThread;
+    private Handler backgroundHandler;
+
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader imageReaderCamera;
+    private boolean camaraActiva = false;
+    private String selectedCameraId = "0";
+
+    public static synchronized boolean isInstanceNull() {
+        return instance == null;
+    }
+
+    public static synchronized CameraService getInstance() {
+        return instance;
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
-        
-        // Iniciar hilos de trabajo
-        if (backgroundThread == null || !backgroundThread.isAlive()) {
-            backgroundThread = new HandlerThread("CameraBG"); 
-            backgroundThread.start();
-            backgroundHandler = new Handler(backgroundThread.getLooper());
-        }
+        instance = this;
+        reportCoreState("camera", "STARTING", "CAMERA_SERVICE_STARTING");
+        createNotificationChannel();
 
-        if (watchdogThread == null || !watchdogThread.isAlive()) {
-            watchdogThread.start(); // Asegurar que el hilo exista aunque no se inicie el bucle aún.
-            watchdogHandler = new Handler(watchdogThread.getLooper());
-        } else {
-             // Si ya existe, resetearlo para asegurar estado limpio si es reinicio completo del proceso.
-             // Nota: En START_STICKY suele ser nuevo instancia o mismo objeto persistente.
-             watchdogHandler.removeCallbacksAndMessages(null); 
-        }
+        PruxBackgroundBypass.aplicarExencionesBackground(this);
 
-        PowerManager.WakeLock wakeLock = (PowerManager) getSystemService(Context.POWER_SERVICE).newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "Indestructible::Cam");
-        wakeLock.acquire(); 
-
-        iniciarServidor("", ""); 
-        
-        reportCoreState("camera", "RUNNING_AGAGRESSIVE_WATCHDOG", "CAMERA_STARTED_WITH_WATCHDOG");
-    }
-
-    /** Lógica del Watchdog: Se ejecuta cada 3 segundos */
-    private void startWatchdogLoop() {
-        watchdogHandler.postDelayed(() -> {
-            synchronized (this) {
-                // Verificar estado lógico y físico simultáneamente
-                boolean isAlive = camaraActiva; 
-                boolean hasWebConnection = true; // Por defecto asumimos conexión, verificar si webServer != null
-                
-                if (!isAlive || needsRecoveryCheck) {
-                    Log.d("WatchDog", "[CICLO] Cámara inactiva o flag activo, forzando reinicio suave...");
-                    
-                    detenerSesionCaptura(); 
-                    try { Thread.sleep(50); } catch(Exception e){} // Reset microsegundo para hardware
-                    
-                    iniciarCamara(); 
-                    needsRecoveryCheck = false;
-                } else {
-                    // Si está activa pero el servidor web parpadeó (ej. timeout), refrescar sesión solo.
-                     CaptureRequest lastReq = captureSession != null ? captureSession.getCamera().createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW) : null;
-                     if(lastReq == null || !lastReq.addTarget(imageReaderCamera.getSurface())){
-                        Log.d("WatchDog", "[CICLO] Sesión de cámara degradada, recreando..."); 
-                         crearSesionCapturaCamara(); 
-                     } else if (!webServer.isAlive()) { // Si tienes método isAlive en tu WebServerManager
-                          Log.d("WatchDog", "[CICLO] Servidor web inactivo, refrescando sesión..."); 
-                           crearSesionCapturaCamara(); 
-                      } else {
-                       needsRecoveryCheck = false; 
-                    }}
-                }
-
-                watchdogHandler.postDelayed(this, 3000); // Intervalo fijo 3s para alta prioridad.
+        try {
+            Intent serverIntent = new Intent(this, ServerService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serverIntent);
+            } else {
+                startService(serverIntent);
             }
-        }, 1500); // Primera verificación rápida tras inicio.
+        } catch (Throwable t) {
+            Log.w("CameraService", "No se pudo asegurar ServerService", t);
+        }
+
+        backgroundThread = new HandlerThread("CameraServiceBackgroundThread");
+        backgroundThread.start();
+        backgroundHandler = new Handler(backgroundThread.getLooper());
+
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (pm != null) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DetectCamera::ServiceWakeLock");
+            wakeLock.acquire();
+        }
+
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wm != null) {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DetectCamera::WifiLock");
+            wifiLock.acquire();
+        }
+
+        iniciarServidor("", "");
+        reportCoreState("camera", "RUNNING", "CAMERA_SERVICE_STARTED");
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        boolean esProyeccion = (intent != null && "ACTION_START_PROJECTION".equals(intent.getAction()));
-        
-        if (!esProyeccion) {
-            iniciarCamara(); // Garantizar activación inmediata al arranque normal.
-        } else {
-             reportCoreState("capture", "STARTING", "PROJECTION_REQUESTED"); 
-        }
+        boolean esProyeccion = intent != null && "ACTION_START_PROJECTION".equals(intent.getAction());
+        if (esProyeccion) reportCoreState("capture", "STARTING", "PROJECTION_START_REQUESTED");
 
         actualizarNotificacionYServicio(esProyeccion);
 
         if (esProyeccion) {
             cancelarNotificacionSolicitudProyeccion();
-            iniciarProyeccionPantalla(... /* args originales */);
-        } 
+            int resultCode = intent.getIntExtra("EXTRA_RESULT_CODE", Activity.RESULT_CANCELED);
+            Intent data = intent.getParcelableExtra("EXTRA_DATA");
+            iniciarProyeccionPantalla(resultCode, data);
+        } else if (intent != null) {
+            String user = intent.getStringExtra("USER_PARAM");
+            String pass = intent.getStringExtra("PASS_PARAM");
+            if (webServer != null && user != null && !user.trim().isEmpty()
+                    && pass != null && !pass.trim().isEmpty()) {
+                webServer.setCredenciales(user, pass);
+            }
+        }
 
-        return START_STICKY; 
+        return START_STICKY;
     }
 
-    /** Inicia la cámara con bucle de lectura infinito robusto */
-    private synchronized void iniciarCamara() {
-        if (camaraActiva && captureSession != null) return; // Evitar doble apertura inmediata. 
-        
-        CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-        try {
-            String idCamerId = selectedCameraId == null ? "0" : selectedCameraId; // Fallback seguro.
+    private void actualizarNotificacionYServicio(boolean incluirMediaProjection) {
+        String ip = obtenerIpReal();
+        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("Servidor Transmitiendo")
+                .setContentText("IP: " + ip + ":" + PUERTO_WEB)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOngoing(true)
+                .build();
 
-            imageReaderCamera = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2);
-            
-            final boolean[] frameReceivedFlag = new boolean[1]; 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            int types = 0;
 
-            imageReaderCamera.setOnImageAvailableListener(reader -> {
-                while ((Image img = reader.acquireLatestImage()) != null && camaraActiva) {
-                    try { 
-                        ByteBuffer buffer = img.getPlanes()[0].getBuffer();
-                        byte[] bytes = new byte[buffer.remaining()];
-                        buffer.get(bytes);
-                        
-                        if(webServer != null && webServer.isAlive()) 
-                            webServer.actualizarFrameCamara(bytes); // Heartbeat visual
-                        
-                        frameReceivedFlag[0] = true; 
-                    } catch(Exception e){} finally {}
+            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            }
 
-                    if(img != null) img.close();
-                    
-                    // Pequeña pausa aleatoria o fija para evitar saturación CPU si hay mucho ruido.
-                    try { Thread.sleep(10); } catch(Exception ignored){} 
-                }, backgroundHandler);
+            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            }
 
-            manager.openCamera(idCamerId, new CameraDevice.StateCallback() {
-                @Override public void onOpened(@NonNull CameraDevice camera) { 
-                    cameraDevice = camera; 
-                    crearSesionCapturaCamara(); 
+            if (incluirMediaProjection && Build.VERSION.SDK_INT >= 34) {
+                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+            }
+
+            if (Build.VERSION.SDK_INT >= 34) {
+                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            }
+
+            try {
+                if (types != 0) {
+                    startForeground(NOTIFICATION_ID, notification, types);
+                } else {
+                    startForeground(NOTIFICATION_ID, notification);
                 }
-                
-                @Override public void onDisconnected(@NonNull CameraDevice camera) { 
-                    Log.d("Camera", "Dispositivo desconectado: "+camera.getId());
-                     if(camera == cameraDevice) reiniciarDispositivoCamerahardware(); 
+            } catch (SecurityException e) {
+                PruxBackgroundBypass.aplicarExencionesBackground(this);
+                try {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification);
+                    }
+                } catch (Exception ex) {
+                    startForeground(NOTIFICATION_ID, notification);
                 }
-
-                @Override public void onError(@NonNull CameraDevice camera, int error) { 
-                    Log.e("CameraError", "ID:"+camera.getId()+", Error Code:"+error);
-                     if(camera == cameraDevice && !camaraActiva) try{ reiniciarDispositivoCamerahardware(); }catch(Exception e){}
-                     // Si es activo (camaraActiva=true), el Watchdog lo verá pronto.
-                }
-
-            }, backgroundHandler);
-
-            camaraActiva = true; 
-            startWatchdogLoop(); 
-
-        } catch (Exception e) { 
-            Log.e("Init", "Error abriendo cámara inicial: " + e.getMessage(), e); 
-            reportCoreState("camera", "ERROR_STARTING", e.getMessage()); 
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
         }
     }
 
-    private void reiniciarDispositivoCamerahardware() {
-        try { cameraDevice.close(); cameraDevice = null;} catch(Exception ignored){}
-        // Pequeño delay para que el hardware libere recursos físicos antes de reabrir.
-        try{ Thread.sleep(100); crearSesionCapturaCamara(); }catch(Exception ignored){}
+    private synchronized void iniciarServidor(String user, String pass) {
+        try {
+            webServer = WebServerManager.getOrStart(this);
+            WebServerManager.attachCameraService(this);
+            if (user != null && !user.trim().isEmpty()
+                    && pass != null && !pass.trim().isEmpty()) {
+                webServer.setCredenciales(user, pass);
+            }
+
+            String ip = obtenerIpReal();
+            mostrarToastEnUI("Servidor Activo: http://" + ip + ":" + PUERTO_WEB);
+
+            Intent intentIp = new Intent("com.example.detectcamera.UPDATE_IP");
+            intentIp.setPackage(getPackageName());
+            intentIp.putExtra("IP_ADDRESS", ip + ":" + PUERTO_WEB);
+            sendBroadcast(intentIp);
+        } catch (IOException e) {
+            Log.e("CameraService", "Error WebServer: " + e.getMessage(), e);
+        }
     }
 
-    private synchronized void crearSesionCapturaCamara() {
-         if(cameraDevice == null || imageReaderCamera == null) return;
-         
-         Surface surface = imageReaderCamera.getSurface(); 
+    public void activarCapturaPantalla() {
+        backgroundHandler.post(() -> {
+            if (screenCaptureController != null && screenCaptureController.isRunning()) return;
 
-            CaptureRequest.Builder rb = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-             if(surface != null && !surface.equals(SurfaceHolder.surface)) { 
-                 surface.release(); 
-             } else { builder.addTarget(surface); 
+            if (MediaProjectionHelper.isPruxAdbAvailable(this)) {
+                MediaProjectionHelper.preparar(this);
+                MediaProjectionHelper.ejecutarComandoShell(this, "am start -n " + getPackageName() + "/.ProjectionActivity");
+            } else {
+                mostrarNotificacionSolicitudProyeccion();
+            }
+        });
+    }
 
-            captureSession = cameraDevice.createCaptureSession(java.util.Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
-                @Override public void onConfigured(@NonNull CameraCaptureSession session) { 
-                    captureSession = session; 
-                     try {
-                         Surface s = imageReaderCamera.getSurface(); // Revalidar superficie actual.
-                         if(s != null) { 
-                             CaptureRequest request = session.getCamera().createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).addTarget(s).build();
-                             
-                             long frameIntervalMs = 30L / 24 * 1000L; // Ajuste fino opcional, default es suficiente.
+    private void mostrarNotificacionSolicitudProyeccion() {
+        Intent pIntent = new Intent(this, ProjectionActivity.class);
+        pIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
-                            captureSession.setRepeatingRequest(request, null, backgroundHandler);
+        PendingIntent pendingIntent = PendingIntent.getActivity(
+                this, 0, pIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-                        } catch(Exception e){ Log.e("Config", "Error config session: "+e.getMessage());} 
+        Notification notification = new NotificationCompat.Builder(this, PROJECTION_CHANNEL_ID)
+                .setContentTitle("Solicitud de Transmisión de Pantalla")
+                .setContentText("Toca aquí para autorizar la captura de pantalla.")
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setFullScreenIntent(pendingIntent, true)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .build();
 
-                    } catch (Exception e){Log.e("Create", "Error creando session repetidor: "+e.getMessage());}
-                }
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.notify(PROJECTION_NOTIF_ID, notification);
+        }
+    }
 
-                @Override public void onConfigureFailed(@NonNull CameraCaptureSession session) { 
-                     Log.w("ConfigFail", "onConfigureFailed");
-                      try { crearSesionCapturaCamara(); } catch(Exception e){} // Intento de recuperación automática.
+    private void cancelarNotificacionSolicitudProyeccion() {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.cancel(PROJECTION_NOTIF_ID);
+        }
+    }
+
+    private synchronized void iniciarProyeccionPantalla(int resultCode, Intent data) {
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            reportCoreState("capture", "WAITING_PERMISSION", "SCREEN_CAPTURE_PERMISSION_NOT_GRANTED");
+            return;
+        }
+
+        detenerProyeccionPantalla();
+
+        MediaProjectionManager projectionManager =
+                (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+
+        if (projectionManager != null) {
+            MediaProjection mediaProjection = projectionManager.getMediaProjection(resultCode, data);
+            if (mediaProjection != null) {
+                this.activeMediaProjection = mediaProjection;
+                screenCaptureController = new ScreenCaptureController(this, mediaProjection, webServer);
+                screenCaptureController.start();
+                reportCoreState("capture", "RUNNING", "SCREEN_CAPTURE_STARTED");
+                Log.i("CameraService", "Nueva sesión de MediaProjection iniciada con éxito.");
+            }
+        }
+    }
+
+    public synchronized MediaProjection getMediaProjection() {
+        return this.activeMediaProjection;
+    }
+
+    public synchronized void detenerProyeccionPantalla() {
+        if (screenCaptureController != null) {
+            screenCaptureController.release();
+            screenCaptureController = null;
+        }
+        if (activeMediaProjection != null) {
+            try {
+                activeMediaProjection.stop();
+            } catch (Exception ignored) {}
+            activeMediaProjection = null;
+        }
+        actualizarNotificacionYServicio(false);
+        reportCoreState("capture", "STOPPED", "SCREEN_CAPTURE_STOPPED");
+        Log.i("CameraService", "Proyección de pantalla detenida y recursos liberados por completo.");
+    }
+
+    public synchronized void iniciarCamara() {
+        if (camaraActiva) return;
+        CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        try {
+            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+
+            imageReaderCamera = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2);
+            imageReaderCamera.setOnImageAvailableListener(reader -> {
+                Image img = null;
+                try {
+                    img = reader.acquireLatestImage();
+                    if (img != null) {
+                        ByteBuffer buffer = img.getPlanes()[0].getBuffer();
+                        byte[] bytes = new byte[buffer.remaining()];
+                        buffer.get(bytes);
+                        if (webServer != null) {
+                            webServer.actualizarFrameCamara(bytes);
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.e("CameraService", "Error frame cámara", e);
+                } finally {
+                    if (img != null) img.close();
                 }
             }, backgroundHandler);
 
-    /** Detiene solo la sesión activa sin cerrar hardware bruscamente */
-    private synchronized void detenerSesionCaptura() {
-         try{
-             if(captureSession != null && captureSession.isOpen()) { 
-                 captureSession.stopRepeating(); 
-                 captureSession.close(); captureSession = null; 
-                 
-                 // Cerrar superficie si está abierta y no se reutilizará inmediatamente (ej. cambio proyeccion)
-                 if(imageReaderCamera.getSurface().getTextureId() > 0 && !surfaceClosed) /* logic simple para release texture si es necesario */
-                     imageReaderCamera.release(); 
+            manager.openCamera(selectedCameraId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(@NonNull CameraDevice camera) {
+                    cameraDevice = camera;
+                    crearSesionCapturaCamara();
+                }
 
-             } else if(captureSession == cameraDevice.getCameraCaptureSession()) { 
-                  Log.d("Stop", "Sesión única detectada, reset.");
-             }
+                @Override
+                public void onDisconnected(@NonNull CameraDevice camera) {
+                    camera.close();
+                    cameraDevice = null;
+                }
 
-        } catch(Exception e){ Log.e("Stop", "Error deteniendo sesión: "+e.getMessage());}
+                @Override
+                public void onError(@NonNull CameraDevice camera, int error) {
+                    camera.close();
+                    cameraDevice = null;
+                }
+            }, backgroundHandler);
+
+            camaraActiva = true;
+            actualizarNotificacionYServicio(screenCaptureController != null && screenCaptureController.isRunning());
+        } catch (Exception e) {
+            Log.e("CameraService", "Error abriendo cámara: " + e.getMessage(), e);
+        }
     }
 
-    @Override public void onDestroy() { 
-        reportCoreState("camera", "STOPPING_AGAGRESSIVE_WATCHDOG"); 
-        
-        stopWatchdogLoop(); 
-        detenerSesionCaptura(); 
-        
-        try{ cameraDevice.close(); cameraDevice = null;}catch(Exception ignored){} 
-        
+    private void crearSesionCapturaCamara() {
+        try {
+            Surface surface = imageReaderCamera.getSurface();
+            CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            builder.addTarget(surface);
+
+            cameraDevice.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+                @Override
+                public void onConfigured(@NonNull CameraCaptureSession session) {
+                    captureSession = session;
+                    try {
+                        captureSession.setRepeatingRequest(builder.build(), null, backgroundHandler);
+                    } catch (Exception e) {
+                        Log.e("CameraService", "Error repitiendo request de cámara", e);
+                    }
+                }
+
+                @Override
+                public void onConfigureFailed(@NonNull CameraCaptureSession session) {}
+            }, backgroundHandler);
+        } catch (Exception e) {
+            Log.e("CameraService", "Error creando sesión cámara", e);
+        }
+    }
+
+    public synchronized void detenerCamara() {
+        if (!camaraActiva) return;
+        try {
+            if (captureSession != null) {
+                captureSession.close();
+                captureSession = null;
+            }
+            if (cameraDevice != null) {
+                cameraDevice.close();
+                cameraDevice = null;
+            }
+            if (imageReaderCamera != null) {
+                imageReaderCamera.close();
+                imageReaderCamera = null;
+            }
+        } catch (Exception e) {
+            Log.e("CameraService", "Error deteniendo cámara", e);
+        }
+        camaraActiva = false;
+        if (webServer != null) {
+            webServer.actualizarFrameCamara(null);
+        }
+        actualizarNotificacionYServicio(screenCaptureController != null && screenCaptureController.isRunning());
+    }
+
+    public synchronized void alternarCamara() {
+        boolean estabaActiva = camaraActiva;
+        if (camaraActiva) detenerCamara();
+        selectedCameraId = "0".equals(selectedCameraId) ? "1" : "0";
+        if (estabaActiva) iniciarCamara();
+    }
+
+    public String obtenerIpReal() {
+        try {
+            for (Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces(); en.hasMoreElements();) {
+                NetworkInterface intf = en.nextElement();
+                for (Enumeration<InetAddress> enumIpAddr = intf.getInetAddresses(); enumIpAddr.hasMoreElements();) {
+                    InetAddress inetAddress = enumIpAddr.nextElement();
+                    if (!inetAddress.isLoopbackAddress() && inetAddress.getAddress().length == 4) {
+                        return inetAddress.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            Log.e("CameraService", "Error obteniendo IP: " + ex.getMessage());
+        }
+        return "127.0.0.1";
+    }
+
+    private void mostrarToastEnUI(String mensaje) {
+        new Handler(Looper.getMainLooper()).post(() ->
+                Toast.makeText(getApplicationContext(), mensaje, Toast.LENGTH_LONG).show());
+    }
+
+    @Override
+    public void onDestroy() {
+        reportCoreState("camera", "STOPPING", "CAMERA_SERVICE_STOPPING");
+        detenerCamara();
+        detenerProyeccionPantalla();
+        reportCoreState("camera", "STOPPED", "CAMERA_SERVICE_STOPPED");
+
+        WebServerManager.detachCameraService(this);
+        webServer = null;
+
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        if (backgroundThread != null) backgroundThread.quitSafely();
+
+        synchronized (CameraService.class) {
+            if (instance == this) {
+                instance = null;
+            }
+        }
+
         super.onDestroy();
     }
 
-    private void startWatchdogLoop() { ... /* Ver código anterior */ } 
-    
-    private void stopWatchdogLoop(){ watchdogHandler.removeCallbacksAndMessages(null); }
+    private void reportCoreState(String key, String state, String event) {
+        PruxCore core = PruxCore.get();
+        if (core != null) core.setState(key, state);
+        if (core != null) core.publish(event, "CameraService", null);
+    }
 
-    // Métodos auxiliares originales (obtenerIP, notificaciones, etc.) mantenido aquí.
-    private synchronized void iniciarServidor(String user, String pass) { /* Logic original */ }
-    
-    public synchronized MediaProjection getMediaProjection() { return this.activeMediaProjection; } 
-    public synchronized void detenerProyeccionPantalla() { /* Logic original */ }
-    
-    @Override public IBinder onBind(Intent intent) { return null; }
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
 
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) {
+                NotificationChannel serviceChannel = new NotificationChannel(
+                        CHANNEL_ID, "Camera Service Channel", NotificationManager.IMPORTANCE_LOW);
+
+                NotificationChannel projChannel = new NotificationChannel(
+                        PROJECTION_CHANNEL_ID, "Solicitudes de Pantalla", NotificationManager.IMPORTANCE_HIGH);
+                projChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+
+                manager.createNotificationChannel(serviceChannel);
+                manager.createNotificationChannel(projChannel);
+            }
+        }
+    }
 }
