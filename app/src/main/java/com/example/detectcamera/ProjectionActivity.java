@@ -34,11 +34,7 @@ public class ProjectionActivity extends Activity {
                 serviceIntent.setAction("ACTION_START_PROJECTION");
                 serviceIntent.putExtra("EXTRA_RESULT_CODE", resultCode);
                 serviceIntent.putExtra("EXTRA_DATA", data);
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent);
-                } else {
-                    startService(serviceIntent);
-                }
+                startService(serviceIntent);
             }
         }
         finish();
