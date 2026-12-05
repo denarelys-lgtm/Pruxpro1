@@ -172,9 +172,25 @@ public class CameraService extends Service {
                 types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
             }
 
-            if (incluirMediaProjection && Build.VERSION.SDK_INT >= 34) {
-                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    // Android 10 o superior
+    if (incluirMediaProjection) {
+        types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+    }
+
+    startForeground(
+        NOTIFICATION_ID,
+        notification,
+        types
+    );
+
+} else {
+    // Android 9, 8, 7 y anteriores
+    startForeground(
+        NOTIFICATION_ID,
+        notification
+    );
+}
 
             if (Build.VERSION.SDK_INT >= 34) {
                 types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
