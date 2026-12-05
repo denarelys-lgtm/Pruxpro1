@@ -50,6 +50,12 @@ public class CameraService extends Service {
     private static final int PROJECTION_NOTIF_ID = 99;
     private static final int PUERTO_WEB = 8080;
 
+    // === Reintentos cámara ===
+    private static final int MAX_REINTENTOS_CAMARA = 5;
+    private static final long DELAY_REINTENTO_BASE_MS = 1500;
+    private static final long DELAY_REINTENTO_MAX_MS = 60_000;
+    private static final long DELAY_MODO_LENTO_MS = 60_000;
+
     private static CameraService instance;
 
     private WebServer webServer;
@@ -65,7 +71,12 @@ public class CameraService extends Service {
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader imageReaderCamera;
-    private boolean camaraActiva = false;
+    private volatile boolean camaraActiva = false;
+    private volatile boolean camaraAbriendo = false;
+    private volatile boolean detencionVoluntaria = false;
+    private volatile boolean modoLentoCamara = false;
+    private int reintentosCamara = 0;
+    private int camaraGeneracion = 0;
     private String selectedCameraId = "0";
 
     public static synchronized boolean isInstanceNull() {
@@ -300,14 +311,35 @@ public class CameraService extends Service {
         Log.i("CameraService", "Proyección de pantalla detenida y recursos liberados por completo.");
     }
 
-    public synchronized void iniciarCamara() {
-        if (camaraActiva) return;
-        CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-        try {
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
+    // ================= CÁMARA =================
 
+    public synchronized void iniciarCamara() {
+        if (camaraActiva || camaraAbriendo) return;
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED) {
+            Log.w("CameraService", "Permiso de cámara no concedido");
+            return;
+        }
+        if (backgroundHandler == null) {
+            Log.w("CameraService", "backgroundHandler nulo, no se puede iniciar cámara");
+            return;
+        }
+
+        // Limpieza defensiva de restos de intentos anteriores
+        liberarRecursosCamara();
+
+        camaraAbriendo = true;
+        detencionVoluntaria = false;
+        final int generacion = ++camaraGeneracion;
+
+        CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        if (manager == null) {
+            camaraAbriendo = false;
+            programarReintentoCamara();
+            return;
+        }
+
+        try {
             imageReaderCamera = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2);
             imageReaderCamera.setOnImageAvailableListener(reader -> {
                 Image img = null;
@@ -329,85 +361,212 @@ public class CameraService extends Service {
             }, backgroundHandler);
 
             manager.openCamera(selectedCameraId, new CameraDevice.StateCallback() {
+
                 @Override
                 public void onOpened(@NonNull CameraDevice camera) {
+                    if (generacion != camaraGeneracion) {
+                        try { camera.close(); } catch (Exception ignored) {}
+                        return;
+                    }
                     cameraDevice = camera;
-                    crearSesionCapturaCamara();
+                    camaraAbriendo = false;
+                    camaraActiva = true;
+                    reintentosCamara = 0;
+                    modoLentoCamara = false;
+                    crearSesionCapturaCamara(generacion);
+                    actualizarNotificacionYServicio(
+                            screenCaptureController != null && screenCaptureController.isRunning());
+                    Log.i("CameraService", "Cámara abierta (id=" + selectedCameraId + ")");
                 }
 
                 @Override
                 public void onDisconnected(@NonNull CameraDevice camera) {
-                    camera.close();
-                    cameraDevice = null;
+                    try { camera.close(); } catch (Exception ignored) {}
+                    if (generacion != camaraGeneracion) return;
+
+                    Log.w("CameraService", "Cámara desconectada, se intentará recuperar");
+                    if (cameraDevice == camera) cameraDevice = null;
+                    limpiarSesion();
+                    camaraActiva = false;
+                    camaraAbriendo = false;
+                    if (webServer != null) webServer.actualizarFrameCamara(null);
+                    actualizarNotificacionYServicio(
+                            screenCaptureController != null && screenCaptureController.isRunning());
+                    programarReintentoCamara();
                 }
 
                 @Override
                 public void onError(@NonNull CameraDevice camera, int error) {
-                    camera.close();
-                    cameraDevice = null;
+                    Log.e("CameraService", "onError cámara: " + descripcionErrorCamara(error));
+                    try { camera.close(); } catch (Exception ignored) {}
+                    if (generacion != camaraGeneracion) return;
+
+                    if (cameraDevice == camera) cameraDevice = null;
+                    limpiarSesion();
+                    camaraActiva = false;
+                    camaraAbriendo = false;
+                    if (webServer != null) webServer.actualizarFrameCamara(null);
+                    actualizarNotificacionYServicio(
+                            screenCaptureController != null && screenCaptureController.isRunning());
+
+                    if (error == CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
+                        Log.w("CameraService", "Cámara deshabilitada por política. No se reintentará.");
+                        return;
+                    }
+                    programarReintentoCamara();
                 }
             }, backgroundHandler);
 
-            camaraActiva = true;
-            actualizarNotificacionYServicio(screenCaptureController != null && screenCaptureController.isRunning());
         } catch (Exception e) {
             Log.e("CameraService", "Error abriendo cámara: " + e.getMessage(), e);
+            camaraAbriendo = false;
+            camaraActiva = false;
+            liberarRecursosCamara();
+            programarReintentoCamara();
         }
     }
 
-    private void crearSesionCapturaCamara() {
+    private void crearSesionCapturaCamara(int generacion) {
+        if (cameraDevice == null || imageReaderCamera == null) return;
+
         try {
             Surface surface = imageReaderCamera.getSurface();
-            CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            CaptureRequest.Builder builder =
+                    cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             builder.addTarget(surface);
 
-            cameraDevice.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+            cameraDevice.createCaptureSession(Collections.singletonList(surface),
+                    new CameraCaptureSession.StateCallback() {
+
                 @Override
                 public void onConfigured(@NonNull CameraCaptureSession session) {
+                    if (generacion != camaraGeneracion) {
+                        try { session.close(); } catch (Exception ignored) {}
+                        return;
+                    }
                     captureSession = session;
                     try {
-                        captureSession.setRepeatingRequest(builder.build(), null, backgroundHandler);
+                        session.setRepeatingRequest(builder.build(), null, backgroundHandler);
+                        Log.i("CameraService", "Sesión cámara configurada OK");
                     } catch (Exception e) {
-                        Log.e("CameraService", "Error repitiendo request de cámara", e);
+                        Log.e("CameraService", "setRepeatingRequest falló: " + e.getMessage(), e);
+                        try { session.close(); } catch (Exception ignored) {}
+                        captureSession = null;
+                        camaraActiva = false;
+                        if (webServer != null) webServer.actualizarFrameCamara(null);
+                        actualizarNotificacionYServicio(
+                                screenCaptureController != null && screenCaptureController.isRunning());
+                        programarReintentoCamara();
                     }
                 }
 
                 @Override
-                public void onConfigureFailed(@NonNull CameraCaptureSession session) {}
+                public void onConfigureFailed(@NonNull CameraCaptureSession session) {
+                    Log.e("CameraService", "onConfigureFailed: configuración de sesión fallida");
+                    try { session.close(); } catch (Exception ignored) {}
+                    if (generacion != camaraGeneracion) return;
+
+                    captureSession = null;
+                    camaraActiva = false;
+                    if (webServer != null) webServer.actualizarFrameCamara(null);
+                    actualizarNotificacionYServicio(
+                            screenCaptureController != null && screenCaptureController.isRunning());
+                    programarReintentoCamara();
+                }
             }, backgroundHandler);
+
         } catch (Exception e) {
-            Log.e("CameraService", "Error creando sesión cámara", e);
+            Log.e("CameraService", "Error creando sesión cámara: " + e.getMessage(), e);
+            captureSession = null;
+            camaraActiva = false;
+            programarReintentoCamara();
+        }
+    }
+
+    private void limpiarSesion() {
+        try {
+            if (captureSession != null) captureSession.close();
+        } catch (Exception ignored) {}
+        captureSession = null;
+    }
+
+    private void liberarRecursosCamara() {
+        limpiarSesion();
+        try {
+            if (cameraDevice != null) cameraDevice.close();
+        } catch (Exception ignored) {}
+        cameraDevice = null;
+        try {
+            if (imageReaderCamera != null) imageReaderCamera.close();
+        } catch (Exception ignored) {}
+        imageReaderCamera = null;
+    }
+
+    private void programarReintentoCamara() {
+        if (detencionVoluntaria || backgroundHandler == null) return;
+
+        final long delay;
+        if (reintentosCamara < MAX_REINTENTOS_CAMARA) {
+            reintentosCamara++;
+            // 1.5s, 3s, 6s, 12s, 24s (cap a 60s)
+            delay = Math.min(
+                    DELAY_REINTENTO_BASE_MS * (1L << (reintentosCamara - 1)),
+                    DELAY_REINTENTO_MAX_MS);
+            Log.i("CameraService", "Reintento rápido #" + reintentosCamara + " en " + delay + "ms");
+        } else {
+            if (!modoLentoCamara) {
+                modoLentoCamara = true;
+                Log.w("CameraService", "Cámara: entrando en modo lento (" + DELAY_MODO_LENTO_MS + "ms)");
+            }
+            delay = DELAY_MODO_LENTO_MS;
+            Log.i("CameraService", "Reintento lento en " + delay + "ms");
+        }
+
+        backgroundHandler.postDelayed(() -> {
+            if (!detencionVoluntaria && !camaraActiva && !camaraAbriendo) {
+                iniciarCamara();
+            }
+        }, delay);
+    }
+
+    private String descripcionErrorCamara(int error) {
+        switch (error) {
+            case CameraDevice.StateCallback.ERROR_CAMERA_IN_USE:
+                return "ERROR_CAMERA_IN_USE (otra app tiene la cámara)";
+            case CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE:
+                return "ERROR_MAX_CAMERAS_IN_USE (demasiadas cámaras abiertas)";
+            case CameraDevice.StateCallback.ERROR_CAMERA_DISABLED:
+                return "ERROR_CAMERA_DISABLED (bloqueada por política)";
+            case CameraDevice.StateCallback.ERROR_CAMERA_DEVICE:
+                return "ERROR_CAMERA_DEVICE (fallo fatal del dispositivo)";
+            case CameraDevice.StateCallback.ERROR_CAMERA_SERVICE:
+                return "ERROR_CAMERA_SERVICE (fallo del servicio de cámara)";
+            default:
+                return "ERROR_DESCONOCIDO(" + error + ")";
         }
     }
 
     public synchronized void detenerCamara() {
-        if (!camaraActiva) return;
-        try {
-            if (captureSession != null) {
-                captureSession.close();
-                captureSession = null;
-            }
-            if (cameraDevice != null) {
-                cameraDevice.close();
-                cameraDevice = null;
-            }
-            if (imageReaderCamera != null) {
-                imageReaderCamera.close();
-                imageReaderCamera = null;
-            }
-        } catch (Exception e) {
-            Log.e("CameraService", "Error deteniendo cámara", e);
-        }
+        detencionVoluntaria = true;
+        camaraGeneracion++;
+        camaraAbriendo = false;
         camaraActiva = false;
+        reintentosCamara = 0;
+        modoLentoCamara = false;
+
+        liberarRecursosCamara();
+
         if (webServer != null) {
             webServer.actualizarFrameCamara(null);
         }
-        actualizarNotificacionYServicio(screenCaptureController != null && screenCaptureController.isRunning());
+        actualizarNotificacionYServicio(
+                screenCaptureController != null && screenCaptureController.isRunning());
+        Log.i("CameraService", "Cámara detenida y recursos liberados");
     }
 
     public synchronized void alternarCamara() {
         boolean estabaActiva = camaraActiva;
-        if (camaraActiva) detenerCamara();
+        detenerCamara();
         selectedCameraId = "0".equals(selectedCameraId) ? "1" : "0";
         if (estabaActiva) iniciarCamara();
     }
