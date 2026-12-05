@@ -411,18 +411,20 @@ public class AudioStreamManager {
     }
 
     private void notificarError(String reason) {
-        AudioStateListener l = listener;
-        if (l != null) {
-            try { l.onAudioStreamError(reason); } catch (Exception ignored) {}
-        }
-        try {
-            PruxCore core = PruxCore.get();
-            if (core != null) {
-                core.setState("audio", "ERROR");
-                core.publish("AUDIO_STREAM_ERROR", "AudioStreamManager", reason);
-            }
-        } catch (Throwable ignored) {}
+    AudioStateListener l = listener;
+    if (l != null) {
+        try { l.onAudioStreamError(reason); } catch (Exception ignored) {}
     }
+    try {
+        PruxCore core = PruxCore.get();
+        if (core != null) {
+            core.setState("audio", "ERROR");
+            java.util.Map<String, String> payload = new java.util.HashMap<>();
+            payload.put("reason", reason != null ? reason : "unknown");
+            core.publish("AUDIO_STREAM_ERROR", "AudioStreamManager", payload);
+        }
+    } catch (Throwable ignored) {}
+}
 
     private void notificarRecuperado() {
         AudioStateListener l = listener;
