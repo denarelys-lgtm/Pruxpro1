@@ -9,6 +9,8 @@ import android.media.projection.MediaProjection;
 import android.os.Build;
 import android.util.Log;
 
+import com.example.detectcamera.core.PruxCore;
+
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PipedInputStream;
@@ -21,21 +23,303 @@ public class AudioStreamManager {
     private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO;
     private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
 
-    private AudioRecord audioRecord;
-    private volatile boolean isRecording = false; // Optimización con volatile para visibilidad de hilos
+    // === Política de reintentos / errores ===
+    private static final int MAX_ERRORES_LECTURA_CONSECUTIVOS = 20;
+    private static final int MAX_REINTENTOS_RAPIDOS = 5;
+    private static final long DELAY_RAPIDO_BASE_MS = 1_000;
+    private static final long DELAY_RAPIDO_MAX_MS = 30_000;
+    private static final int MAX_REINTENTOS_LENTOS = 15;
+    private static final long DELAY_LENTO_MS = 30_000;
+    private static final long PAUSA_SIN_DATOS_MS = 20;
+    private static final long PAUSA_ERROR_LECTURA_MS = 20;
+
+    private static final long JOIN_TIMEOUT_MS = 2_000;
+    private static final long JOIN_FORCE_TIMEOUT_MS = 1_000;
+
+    /** Callback opcional para el servicio/UI. */
+    public interface AudioStateListener {
+        void onAudioStreamError(String reason);
+        void onAudioStreamRecovered();
+        void onAudioStreamStopped();
+    }
+
+    private volatile AudioRecord audioRecord;
+    private volatile boolean isRecording = false;
+    private volatile boolean detencionSolicitada = false;
     private Thread recordingThread;
     private PipedOutputStream pipedOutputStream;
+    private PipedInputStream pipedInputStream;
+
+    private volatile AudioStateListener listener;
+    private int modoActual = 0;
+    private MediaProjection mediaProjectionActual;
+
+    public void setListener(AudioStateListener l) {
+        this.listener = l;
+    }
+
+    public boolean isRecording() {
+        return isRecording;
+    }
+
+    // ============================================================
+    //  INICIO
+    // ============================================================
 
     public synchronized InputStream iniciarCaptura(int modo, MediaProjection mediaProjection) {
         detenerCaptura();
 
+        this.modoActual = modo;
+        this.mediaProjectionActual = mediaProjection;
+        this.detencionSolicitada = false;
+
         int minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
-        int bufferSize = Math.max(minBufferSize * 4, 8192);
+        final int bufferSize = Math.max(minBufferSize > 0 ? minBufferSize * 4 : 8192, 8192);
 
         try {
-            if (modo == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
+            pipedOutputStream = new PipedOutputStream();
+            pipedInputStream = new PipedInputStream(pipedOutputStream, bufferSize * 2);
+        } catch (Exception e) {
+            Log.e(TAG, "Error creando pipes: " + e.getMessage(), e);
+            pipedOutputStream = null;
+            pipedInputStream = null;
+            notificarError("pipe_creation_failed");
+            return null;
+        }
+
+        AudioRecord ar = crearAudioRecord(modo, mediaProjection, bufferSize);
+        if (ar == null) {
+            Log.e(TAG, "AudioRecord no se pudo inicializar inicialmente");
+            descartarPipes();
+            notificarError("init_failed");
+            return null;
+        }
+        this.audioRecord = ar;
+
+        isRecording = true;
+        recordingThread = new Thread(() -> loopCaptura(bufferSize), "AudioStreamThread");
+        recordingThread.start();
+
+        notificarIniciado();
+        Log.i(TAG, "Captura de audio iniciada (modo=" + modo + ")");
+        return pipedInputStream;
+    }
+
+    // ============================================================
+    //  HILO DE LECTURA (único dueño del ciclo de vida de AudioRecord)
+    // ============================================================
+
+    private void loopCaptura(int bufferSize) {
+        byte[] buffer = new byte[bufferSize];
+        int erroresLectura = 0;
+        int reintentosRapidos = 0;
+        int reintentosLentos = 0;
+
+        try {
+            // 1) Cabecera WAV (una sola vez por sesión de stream)
+            try {
+                escribirCabeceraWav(pipedOutputStream, SAMPLE_RATE, 1, 16);
+            } catch (Exception e) {
+                Log.e(TAG, "No se pudo escribir cabecera WAV: " + e.getMessage(), e);
+                notificarError("header_failed");
+                return; // finally cerrará todo
+            }
+
+            // 2) Bucle principal
+            while (!detencionSolicitada) {
+                // -- Asegurar AudioRecord válido (reabrir si murió) --
+                if (audioRecord == null) {
+                    AudioRecord nuevo = crearAudioRecord(modoActual, mediaProjectionActual, bufferSize);
+                    if (nuevo == null) {
+                        long delay;
+                        if (reintentosRapidos < MAX_REINTENTOS_RAPIDOS) {
+                            reintentosRapidos++;
+                            delay = Math.min(
+                                    DELAY_RAPIDO_BASE_MS * (1L << (reintentosRapidos - 1)),
+                                    DELAY_RAPIDO_MAX_MS);
+                            Log.w(TAG, "Reintento rápido reapertura #" + reintentosRapidos
+                                    + " en " + delay + "ms");
+                        } else if (reintentosLentos < MAX_REINTENTOS_LENTOS) {
+                            reintentosLentos++;
+                            delay = DELAY_LENTO_MS;
+                            Log.w(TAG, "Reintento lento reapertura #" + reintentosLentos
+                                    + " en " + delay + "ms");
+                        } else {
+                            Log.e(TAG, "Reapertura de AudioRecord agotada ("
+                                    + reintentosRapidos + " rápidos + "
+                                    + reintentosLentos + " lentos)");
+                            notificarError("reopen_exhausted");
+                            return; // finally cerrará todo
+                        }
+                        dormirInterrumpible(delay);
+                        continue;
+                    }
+                    audioRecord = nuevo;
+                    erroresLectura = 0;
+                    Log.i(TAG, "AudioRecord recuperado");
+                    notificarRecuperado();
+                    reintentosRapidos = 0;
+                    reintentosLentos = 0;
+                }
+
+                // -- Leer y clasificar resultado --
+                int bytesRead;
+                try {
+                    bytesRead = audioRecord.read(buffer, 0, buffer.length);
+                } catch (Exception e) {
+                    Log.e(TAG, "Excepción en read(): " + e.getMessage(), e);
+                    bytesRead = AudioRecord.ERROR_DEAD_OBJECT;
+                }
+
+                if (bytesRead > 0) {
+                    // Datos válidos
+                    erroresLectura = 0;
+                    try {
+                        pipedOutputStream.write(buffer, 0, bytesRead);
+                        pipedOutputStream.flush();
+                    } catch (Exception e) {
+                        // El consumidor cerró el stream: terminamos limpiamente
+                        Log.w(TAG, "Stream cerrado por consumidor: " + e.getMessage());
+                        return;
+                    }
+                } else if (bytesRead == 0) {
+                    // Sin datos: pausa breve, NO es error
+                    dormirInterrumpible(PAUSA_SIN_DATOS_MS);
+                } else {
+                    // Error de lectura: distinguir tipo
+                    erroresLectura++;
+                    Log.w(TAG, "read() error: " + describirErrorRead(bytesRead)
+                            + " (consecutivos=" + erroresLectura + ")");
+
+                    if (bytesRead == AudioRecord.ERROR_DEAD_OBJECT) {
+                        // Objeto muerto: reabrir inmediatamente
+                        Log.e(TAG, "AudioRecord DEAD_OBJECT, reabriendo de inmediato");
+                        AudioRecord viejo = audioRecord;
+                        audioRecord = null;
+                        liberarAudioRecord(viejo);
+                        erroresLectura = 0;
+                        continue;
+                    }
+
+                    if (erroresLectura >= MAX_ERRORES_LECTURA_CONSECUTIVOS) {
+                        Log.e(TAG, "Demasiados errores consecutivos, reabriendo AudioRecord");
+                        AudioRecord viejo = audioRecord;
+                        audioRecord = null;
+                        liberarAudioRecord(viejo);
+                        erroresLectura = 0;
+                    } else {
+                        dormirInterrumpible(PAUSA_ERROR_LECTURA_MS);
+                    }
+                }
+            }
+        } finally {
+            cerrarTodo();
+        }
+    }
+
+    // ============================================================
+    //  LIMPIEZA (siempre desde el hilo dueño)
+    // ============================================================
+
+    private void cerrarTodo() {
+        // Cierra el pipe de escritura: el consumidor recibe EOF limpio
+        cerrarPipeEscritura();
+        // Solo ahora el AudioRecord puede liberarse con seguridad
+        AudioRecord ar = audioRecord;
+        audioRecord = null;
+        liberarAudioRecord(ar);
+        isRecording = false;
+        notificarDetenido();
+        Log.i(TAG, "Captura de audio finalizada y recursos liberados");
+    }
+
+    private void cerrarPipeEscritura() {
+        if (pipedOutputStream != null) {
+            try { pipedOutputStream.close(); } catch (Exception ignored) {}
+            pipedOutputStream = null;
+        }
+    }
+
+    /** Cierra ambos extremos (solo en rutas de error donde el consumidor nunca recibió el stream). */
+    private void descartarPipes() {
+        cerrarPipeEscritura();
+        if (pipedInputStream != null) {
+            try { pipedInputStream.close(); } catch (Exception ignored) {}
+            pipedInputStream = null;
+        }
+    }
+
+    private void liberarAudioRecord(AudioRecord ar) {
+        if (ar == null) return;
+        try {
+            if (ar.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                ar.stop();
+            }
+        } catch (Exception ignored) {}
+        try {
+            ar.release();
+        } catch (Exception ignored) {}
+    }
+
+    // ============================================================
+    //  DETENCIÓN
+    // ============================================================
+
+    public synchronized void detenerCaptura() {
+        detencionSolicitada = true;
+
+        // 1) Desbloquear un read() en curso (stop es seguro desde otro hilo; release NO)
+        AudioRecord ar = audioRecord;
+        if (ar != null) {
+            try {
+                if (ar.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    ar.stop();
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // 2) Desbloquear un write() bloqueado cerrando el pipe
+        cerrarPipeEscritura();
+
+        // 3) Esperar a que el hilo termine (él libera el AudioRecord)
+        Thread t = recordingThread;
+        if (t != null && t != Thread.currentThread()) {
+            try {
+                t.join(JOIN_TIMEOUT_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            if (t.isAlive()) {
+                Log.w(TAG, "Hilo de audio no terminó en " + JOIN_TIMEOUT_MS + "ms, interrumpiendo");
+                t.interrupt();
+                try {
+                    t.join(JOIN_FORCE_TIMEOUT_MS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (t.isAlive()) {
+                Log.e(TAG, "Hilo de audio sigue vivo; se deja terminar por sí solo (no se libera AudioRecord aquí)");
+            } else {
+                recordingThread = null;
+            }
+        } else {
+            recordingThread = null;
+        }
+
+        isRecording = false;
+    }
+
+    // ============================================================
+    //  HELPERS
+    // ============================================================
+
+    private AudioRecord crearAudioRecord(int modo, MediaProjection mp, int bufferSize) {
+        AudioRecord ar = null;
+        try {
+            if (modo == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mp != null) {
                 AudioPlaybackCaptureConfiguration config =
-                        new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                        new AudioPlaybackCaptureConfiguration.Builder(mp)
                                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                                 .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
@@ -47,84 +331,130 @@ public class AudioStreamManager {
                         .setChannelMask(CHANNEL_CONFIG)
                         .build();
 
-                audioRecord = new AudioRecord.Builder()
+                ar = new AudioRecord.Builder()
                         .setAudioFormat(format)
                         .setBufferSizeInBytes(bufferSize)
                         .setAudioPlaybackCaptureConfig(config)
                         .build();
             } else {
-                audioRecord = new AudioRecord(
+                ar = new AudioRecord(
                         MediaRecorder.AudioSource.MIC,
                         SAMPLE_RATE,
                         CHANNEL_CONFIG,
                         AUDIO_FORMAT,
-                        bufferSize
-                );
+                        bufferSize);
             }
 
-            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord no se pudo inicializar.");
+            if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord no inicializado");
+                liberarAudioRecord(ar);
                 return null;
             }
 
-            audioRecord.startRecording();
-            isRecording = true;
+            try {
+                ar.startRecording();
+            } catch (Exception e) {
+                Log.e(TAG, "startRecording falló: " + e.getMessage(), e);
+                liberarAudioRecord(ar);
+                return null;
+            }
 
-            pipedOutputStream = new PipedOutputStream();
-            PipedInputStream pipedInputStream = new PipedInputStream(pipedOutputStream, bufferSize * 2);
+            if (ar.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                Log.e(TAG, "AudioRecord no está grabando tras startRecording");
+                liberarAudioRecord(ar);
+                return null;
+            }
 
-            recordingThread = new Thread(() -> {
-                byte[] buffer = new byte[bufferSize];
-                try {
-                    escribirCabeceraWav(pipedOutputStream, SAMPLE_RATE, 1, 16);
-
-                    while (isRecording && !Thread.currentThread().isInterrupted()) {
-                        int bytesRead = audioRecord.read(buffer, 0, buffer.length);
-                        if (bytesRead > 0) {
-                            pipedOutputStream.write(buffer, 0, bytesRead);
-                            pipedOutputStream.flush();
-                        } else {
-                            // Pausa pasiva si no hay datos disponibles para liberar CPU
-                            try { Thread.sleep(20); } catch (InterruptedException ie) { break; }
-                        }
-                    }
-                } catch (Exception e) {
-                    Log.e(TAG, "Error en transmisión de audio: " + e.getMessage());
-                }
-            }, "AudioStreamThread");
-
-            recordingThread.start();
-            return pipedInputStream;
-
+            return ar;
         } catch (Exception e) {
-            Log.e(TAG, "Error iniciando AudioRecord: " + e.getMessage());
-            detenerCaptura();
+            Log.e(TAG, "Excepción creando AudioRecord: " + e.getMessage(), e);
+            liberarAudioRecord(ar);
             return null;
         }
     }
 
-    public synchronized void detenerCaptura() {
-        isRecording = false;
-        if (recordingThread != null) {
-            recordingThread.interrupt();
-            recordingThread = null;
-        }
-        if (audioRecord != null) {
-            try {
-                if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop();
-                }
-                audioRecord.release();
-            } catch (Exception ignored) {}
-            audioRecord = null;
-        }
-        if (pipedOutputStream != null) {
-            try {
-                pipedOutputStream.close();
-            } catch (Exception ignored) {}
-            pipedOutputStream = null;
+    private String describirErrorRead(int code) {
+        switch (code) {
+            case AudioRecord.ERROR_INVALID_OPERATION:
+                return "ERROR_INVALID_OPERATION";
+            case AudioRecord.ERROR_BAD_VALUE:
+                return "ERROR_BAD_VALUE";
+            case AudioRecord.ERROR_DEAD_OBJECT:
+                return "ERROR_DEAD_OBJECT";
+            case AudioRecord.ERROR:
+                return "ERROR";
+            default:
+                return "ERROR_DESCONOCIDO(" + code + ")";
         }
     }
+
+    private void dormirInterrumpible(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // ============================================================
+    //  NOTIFICACIONES (listener + PruxCore)
+    // ============================================================
+
+    private void notificarIniciado() {
+        try {
+            PruxCore core = PruxCore.get();
+            if (core != null) {
+                core.setState("audio", "RUNNING");
+                core.publish("AUDIO_STREAM_STARTED", "AudioStreamManager", null);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void notificarError(String reason) {
+        AudioStateListener l = listener;
+        if (l != null) {
+            try { l.onAudioStreamError(reason); } catch (Exception ignored) {}
+        }
+        try {
+            PruxCore core = PruxCore.get();
+            if (core != null) {
+                core.setState("audio", "ERROR");
+                core.publish("AUDIO_STREAM_ERROR", "AudioStreamManager", reason);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void notificarRecuperado() {
+        AudioStateListener l = listener;
+        if (l != null) {
+            try { l.onAudioStreamRecovered(); } catch (Exception ignored) {}
+        }
+        try {
+            PruxCore core = PruxCore.get();
+            if (core != null) {
+                core.setState("audio", "RUNNING");
+                core.publish("AUDIO_STREAM_RECOVERED", "AudioStreamManager", null);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void notificarDetenido() {
+        AudioStateListener l = listener;
+        if (l != null) {
+            try { l.onAudioStreamStopped(); } catch (Exception ignored) {}
+        }
+        try {
+            PruxCore core = PruxCore.get();
+            if (core != null) {
+                core.setState("audio", "STOPPED");
+                core.publish("AUDIO_STREAM_STOPPED", "AudioStreamManager", null);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    // ============================================================
+    //  CABECERA WAV
+    // ============================================================
 
     private void escribirCabeceraWav(OutputStream out, int sampleRate, int channels, int bitsPerSample) throws Exception {
         byte[] header = new byte[44];
@@ -159,5 +489,6 @@ public class AudioStreamManager {
         header[43] = (byte) ((totalDataLen >> 24) & 0xff);
 
         out.write(header, 0, 44);
+        out.flush();
     }
 }
