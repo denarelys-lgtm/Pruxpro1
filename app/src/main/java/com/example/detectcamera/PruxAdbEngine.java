@@ -119,10 +119,7 @@ public final class PruxAdbEngine {
     }
 
     // ==========================================================================
-    //  HEARTBEAT
-    //  Bug anterior: "host:version" NO termina en '\n', por eso BufferedReader
-    //  .readLine() bloqueaba indefinidamente y el heartbeat SIEMPRE fallaba.
-    //  Solución: leer bytes crudos + watchdog que cierra el stream al timeout.
+    //  HEARTBEAT (lectura cruda + watchdog)
     // ==========================================================================
     private boolean performHeartbeat() {
         final AbsAdbConnectionManager manager;
@@ -140,8 +137,6 @@ public final class PruxAdbEngine {
                 stream = manager.openStream("host:version");
                 final AdbStream s = stream;
 
-                // El watchdog cierra el stream si el timeout vence, lo que
-                // desbloquea cualquier read() que esté esperando.
                 watchdog = new Thread(() -> {
                     try {
                         Thread.sleep(HEARTBEAT_TIMEOUT_MS);
@@ -152,8 +147,6 @@ public final class PruxAdbEngine {
                 watchdog.start();
 
                 InputStream in = stream.openInputStream();
-                // En ADB "host:version" responde OKAY+len+ver: llegan bytes
-                // y NO hay '\n'. Con un read() basta para verificar liveness.
                 byte[] buf = new byte[64];
                 int n = in.read(buf);
                 result.complete(n > 0);
@@ -199,7 +192,6 @@ public final class PruxAdbEngine {
                 if (!ok && monitoring.get()) requestReconnect();
             }, delay, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
-            // Monitor ya apagado (shutdown) → no reintentar
             reconnectRunning.set(false);
             Log.w(TAG, "Monitor apagado; se cancela la reconexión programada");
         }
@@ -219,6 +211,7 @@ public final class PruxAdbEngine {
             if (!ok) ok = manager.autoConnect(context, AUTOCONNECT_TIMEOUT_MS);
 
             if (ok) {
+                tryBootstrapPermissionGrant(manager);   // ← BOOTSTRAP
                 synchronized (connectionLock) { connected = true; }
                 reconnectDelay = FIRST_RECONNECT_DELAY_MS;
                 Log.i(TAG, "ADB conectado. Puerto=" + port);
@@ -247,6 +240,7 @@ public final class PruxAdbEngine {
                 if (port > 0) {
                     lastKnownPort = port;
                     if (manager.connect("127.0.0.1", port)) {
+                        tryBootstrapPermissionGrant(manager);   // ← BOOTSTRAP
                         connected = true;
                         reconnectDelay = FIRST_RECONNECT_DELAY_MS;
                         notifyAdbState(true);
@@ -254,6 +248,7 @@ public final class PruxAdbEngine {
                     }
                 }
                 if (manager.autoConnect(context, AUTOCONNECT_TIMEOUT_MS)) {
+                    tryBootstrapPermissionGrant(manager);       // ← BOOTSTRAP
                     connected = true;
                     reconnectDelay = FIRST_RECONNECT_DELAY_MS;
                     notifyAdbState(true);
@@ -263,6 +258,30 @@ public final class PruxAdbEngine {
 
             connected = false;
             return false;
+        }
+    }
+
+    // ==========================================================================
+    //  BOOTSTRAP: autoconcederse WRITE_SECURE_SETTINGS vía `pm grant`.
+    //  Una vez concedido, AdbPortResolver puede activar la depuración
+    //  inalámbrica automáticamente en cada arranque sin intervención humana.
+    // ==========================================================================
+    private void tryBootstrapPermissionGrant(@NonNull AbsAdbConnectionManager manager) {
+        if (AdbPortResolver.hasWriteSecureSettingsPermission(context)) return;
+
+        try {
+            executeShell(manager,
+                    "pm grant " + context.getPackageName() +
+                    " android.permission.WRITE_SECURE_SETTINGS");
+
+            if (AdbPortResolver.hasWriteSecureSettingsPermission(context)) {
+                Log.i(TAG, "Bootstrap OK: WRITE_SECURE_SETTINGS concedido vía ADB shell");
+                AdbPortResolver.enableWirelessDebugging(context);
+            } else {
+                Log.w(TAG, "Bootstrap: pm grant no aplicó el permiso");
+            }
+        } catch (Throwable t) {
+            Log.d(TAG, "Bootstrap grant no aplicado: " + friendly(t));
         }
     }
 
@@ -293,6 +312,8 @@ public final class PruxAdbEngine {
                     if (!connectedNow) connectedNow = manager.autoConnect(context, AUTOCONNECT_TIMEOUT_MS);
                 } catch (AdbPairingRequiredException ignored) {}
 
+                if (connectedNow) tryBootstrapPermissionGrant(manager);   // ← BOOTSTRAP
+
                 synchronized (connectionLock) { connected = connectedNow; }
 
                 message = connectedNow ? "Emparejado y conectado" : "Emparejado; esperando conexión";
@@ -322,6 +343,7 @@ public final class PruxAdbEngine {
                 if (!success) success = manager.autoConnect(context, AUTOCONNECT_TIMEOUT_MS);
 
                 if (success) {
+                    tryBootstrapPermissionGrant(manager);   // ← BOOTSTRAP
                     synchronized (connectionLock) { connected = true; }
                     reconnectDelay = FIRST_RECONNECT_DELAY_MS;
                     message = "ADB conectado";
@@ -364,10 +386,7 @@ public final class PruxAdbEngine {
     }
 
     // ==========================================================================
-    //  SHELL
-    //  Bug anterior: BufferedReader.readLine() podía bloquear con comandos sin
-    //  salto de línea final o con streams que no cierran. Se reemplaza por
-    //  lectura cruda + watchdog que cierra el AdbStream al timeout.
+    //  SHELL (lectura cruda + watchdog)
     // ==========================================================================
     @NonNull
     private String executeShell(@NonNull AbsAdbConnectionManager manager,
@@ -390,13 +409,10 @@ public final class PruxAdbEngine {
 
             try {
                 int n;
-                // Bloquea hasta EOF (comando terminado) o hasta que el watchdog
-                // cierre el stream (timeout). Cualquier caso rompe el bucle.
                 while ((n = in.read(buf)) != -1) {
                     out.write(buf, 0, n);
                 }
             } catch (IOException e) {
-                // Puede ser cierre por watchdog: se ignora y se devuelve lo acumulado
                 Log.d(TAG, "Shell stream cerrado: " + e.getMessage());
             } finally {
                 watchdog.interrupt();
