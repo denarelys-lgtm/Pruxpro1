@@ -3,6 +3,7 @@ package com.example.detectcamera;
 import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
@@ -17,133 +18,227 @@ import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
-// Importos adicionales según tu estructura (ej: WebServerManager, CloudflareTunnelManager)
+import java.io.IOException;
 
+import com.example.detectcamera.core.PruxCore;
+
+/**
+ * Servicio persistente del servidor Android.
+ * El servidor y el monitor ADB son independientes.
+ */
 public class ServerService extends Service {
 
-    private static final String TAG = "ServerService"; // Nombre claro para logs.
-    
-    private static final String CHANNEL_ID = "ServerServiceChannel"; 
-    private static final int NOTIFICATION_ID = 7001; 
-    
-    // Estado del servicio y tiempos de recuperación
-    public interface WatchdogCallback<T> { void onWatchdogAction(T component); } 
+    private static final String TAG = "ServerService";
+    private static final String CHANNEL_ID = "ServerServiceChannel";
+    private static final int NOTIFICATION_ID = 7001;
 
-    private volatile boolean running; 
-    private volatile boolean serviceActive; 
-    
-    // Hilo principal para monitoreo periódico sin bloquear la UI.
-    private final Handler persistenceHandler = new Handler(Looper.getMainLooper()); 
-    
-    // Tiempo entre chequeos (45s es suficiente para Android moderno, pero ajustable).
-    private static final long PERSISTENCE_CHECK_MS = 60_000L; 
-    private long lastCameraRecoveryAttempt = 0; // Timestamp para evitar reinicios inmediatos de cámara tras fallo.
+    private volatile boolean running;
+    private volatile boolean serviceActive;
+    private final Handler persistenceHandler = new Handler(Looper.getMainLooper());
+    private static final long PERSISTENCE_CHECK_MS = 45_000L;
+    private long lastCameraRecoveryAttempt;
 
-    public ServerService() { super(); }
+    private final Runnable persistenceCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (!serviceActive) return;
+            verifyAndRecoverComponents();
+            persistenceHandler.postDelayed(this, PERSISTENCE_CHECK_MS);
+        }
+    };
 
-    @Override public void onCreate() {
+    @Override
+    public void onCreate() {
         super.onCreate();
-        
-        synchronized(this) { serviceActive = true; running = false;} 
+        serviceActive = true;
 
-        createNotificationChannel(); 
-        
-        try{ reportCoreState("network", "STARTING"); registerNetworkRecovery(); } catch(Exception e){ Log.e(TAG,"Error inicializando watchdogs",e);}
+        createNotificationChannel();
+        reportCoreState("network", "STARTING", "SERVER_STARTING");
+        registerNetworkRecovery();
 
-        startForeground(NOTIFICATION_ID, buildNotification("Inicializando servidor...")); 
-        
-        persistenceHandler.removeCallbacks(persistenceCheck); 
-        persistenceHandler.postDelayed(persistenceCheck, PERSISTENCE_CHECK_MS); // Iniciar chequeo periódico.
+        startForeground(NOTIFICATION_ID, buildNotification("Inicializando servidor..."));
+        persistenceHandler.removeCallbacks(persistenceCheck);
+        persistenceHandler.postDelayed(persistenceCheck, PERSISTENCE_CHECK_MS);
 
-        try{ WebServerManager.start(this); } catch(IOException e){ running=false; Log.e(TAG, "No se pudo iniciar WebServer", e);}
-        
-        if(running) { 
-            DeviceRegistryManager.registrarDispositivoEnNube(getApplicationContext(), null); 
-            CloudflareTunnelManager.iniciarTunel(this); 
-        } else {
-             Log.w(TAG, "WebServer falló en inicio inicial, watchdog intentará recuperarlo.");
+        try {
+            WebServerManager.start(this);
+            running = true;
+            reportCoreState("network", "RUNNING", "SERVER_STARTED");
+            updateNotification();
+            Log.i(TAG, "Servidor Android iniciado y escuchando en puerto "
+                    + WebServerManager.getPuerto());
+
+            // Solo publicamos el dispositivo y abrimos el túnel si el servidor local arrancó.
+            DeviceRegistryManager.registrarDispositivoEnNube(getApplicationContext(), null);
+            CloudflareTunnelManager.iniciarTunel(this);
+        } catch (IOException e) {
+            running = false;
+            reportCoreState("network", "ERROR", "SERVER_START_FAILED");
+            Log.e(TAG, "No se pudo iniciar WebServer; Cloudflare no será iniciado", e);
         }
 
-        PruxAdbEngine.get(this).startPersistentMonitoring(); // Asegurar monitor ADB inmediatamente.
+        PruxAdbEngine.get(this).startPersistentMonitoring();
     }
 
-    @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_STICKY; // Mantener servicio si se reinicia tras desconexión de red.
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
     }
 
-    /** Watchdog principal: Recupera componentes individuales sin reiniciar todo el proceso. */
-    private final Runnable persistenceCheck = new Runnable() { 
-        @Override public void run() { 
-            if(!serviceActive) { persistenceHandler.removeCallbacks(persistenceCheck); return;} 
-
-            try{ verifyAndRecoverComponents(); } catch(Throwable t){ Log.e(TAG,"Watchdog ciclo falló",t);} 
-            
-            // Pausa dinámica para evitar saturación en Android 8/9 (retraso ligeramente mayor).
-            long delay = Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ? 50_000L : PERSISTENCE_CHECK_MS; 
-            
-             if(delay > 60_000L && !Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) { 
-                 // Ajuste específico: si es muy antiguo, chequear cada minuto.
-                 persistenceHandler.postDelayed(this, delay); 
-             } else { 
-                persistenceHandler.postDelayed(this, PERSISTENCE_CHECK_MS); 
-            }
-
-        }};
-
+    /** Recupera los subsistemas que hayan caído sin reiniciar el proceso completo. */
     private void verifyAndRecoverComponents() {
-        try{ 
-            if(!WebServerManager.isRunning()) { Log.w(TAG,"Watchdog: WebServer detenido; intentando recuperarlo."); WebServerManager.start(getApplicationContext()); running=true;} 
+        if (!serviceActive) return;
 
-            if(running && !CloudflareTunnelManager.isRequested()){ CloudflareTunnelManager.iniciarTunel(getApplicationContext());} 
-            
-            PruxAdbEngine.get(getApplicationContext()).startPersistentMonitoring(); // Reiniciar monitor ADB si se desconectó.
+        // 1) WebServer
+        try {
+            if (!WebServerManager.isRunning()) {
+                Log.w(TAG, "Watchdog: WebServer detenido; intentando recuperarlo.");
+                WebServerManager.start(getApplicationContext());
+                running = true;
+                updateNotification();
+            }
+        } catch (Throwable error) {
+            running = false;
+            Log.e(TAG, "Watchdog: recuperación del servidor falló", error);
+        }
 
-             long now = SystemClock.elapsedRealtime(); 
-             if(CameraService == null || (CameraService.isInstanceNull())){ 
-                 // Evitar reinicio inmediato de cámara tras fallo (dar 120s de espera).
-                if(now - lastCameraRecoveryAttempt >= 120_000L){ 
-                    lastCameraRecoveryAttempt = now; 
-                    Log.w(TAG, "Watchdog: CameraService no activo; solicitando recuperación."); 
-                    ContextCompat.startForegroundService(getApplicationContext(), new Intent(this, CameraService.class)); 
-                } else {
-                     // Si pasó menos tiempo, es un "reboot rápido", esperar.
-                     Thread.sleep(500L); // Pequeño respiro para evitar stack overflow en hilos.
-                }
+        // 2) Túnel Cloudflare
+        try {
+            if (running && !CloudflareTunnelManager.isRequested()) {
+                Log.w(TAG, "Watchdog: recuperando solicitud del túnel Cloudflare.");
+                CloudflareTunnelManager.iniciarTunel(getApplicationContext());
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "Watchdog: recuperación Cloudflare falló", error);
+        }
 
-            } catch(Throwable error) { Log.w(TAG,"Watchdog: Android no permitió reactivar CameraService inmediatamente",error);} 
+        // 3) Monitor ADB
+        try {
+            PruxAdbEngine.get(getApplicationContext()).startPersistentMonitoring();
+        } catch (Throwable error) {
+            Log.w(TAG, "Watchdog: monitor ADB no disponible", error);
+        }
 
-        } catch(Exception e){ running=false; Log.e(TAG,"Recuperación crítica falló",e);}
-
+        // 4) CameraService
+        try {
+            long now = SystemClock.elapsedRealtime();
+            if (CameraService.isInstanceNull()
+                    && now - lastCameraRecoveryAttempt >= 120_000L) {
+                lastCameraRecoveryAttempt = now;
+                Log.w(TAG, "Watchdog: CameraService no está activo; solicitando recuperación.");
+                ContextCompat.startForegroundService(
+                        getApplicationContext(),
+                        new Intent(getApplicationContext(), CameraService.class));
+            }
+        } catch (Throwable error) {
+            // Android puede exigir que la cámara se reactive desde una actividad visible
+            // o tras una nueva autorización. El resto del núcleo permanece activo.
+            Log.w(TAG, "Watchdog: Android no permitió reactivar CameraService en segundo plano", error);
+        }
     }
 
-    private Notification buildNotification(String text) { 
-        String ip = WebServerManager.get() != null ? ":" + WebServerManager.getPuerto() : "Pendiente de IP"; 
-        
-        return new NotificationCompat.Builder(this, CHANNEL_ID) 
-                .setContentTitle("DetectCamera") 
-                .setContentText(text + " · " + ip) 
-                .setSmallIcon(android.R.drawable.ic_menu_camera) 
-                .setPriority(NotificationCompat.PRIORITY_MIN) // No molestar al usuario (silencioso).
-                .setOngoing(true).build(); 
+    private Notification buildNotification(String text) {
+        String ip = "Servidor local";
+        if (WebServerManager.get() != null) {
+            int puerto = WebServerManager.getPuerto();
+            ip = "Servidor activo en :" + puerto;
+        }
 
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("DetectCamera")
+                .setContentText(text + " · " + ip)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setOngoing(true)
+                .build();
     }
 
-    @Override public void onDestroy() {
-        running = false; serviceActive = false; 
-        
-        persistenceHandler.removeCallbacks(persistenceCheck); 
-        reportCoreState("network", "STOPPED"); 
-        
-        WebServerManager.stop(); CloudflareTunnelManager.detenerTunel(); 
-        
-        Log.w(TAG, "ServerService destruido correctamente."); 
+    private void updateNotification() {
+        NotificationManager nm =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.notify(NOTIFICATION_ID, buildNotification("Servidor activo"));
+        }
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.createNotificationChannel(new NotificationChannel(
+                        CHANNEL_ID,
+                        "Servidor DetectCamera",
+                        NotificationManager.IMPORTANCE_MIN));
+            }
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        serviceActive = false;
+        persistenceHandler.removeCallbacks(persistenceCheck);
+        reportCoreState("network", "STOPPED", "SERVER_DESTROYED");
+        PruxCore core = PruxCore.get();
+        if (core != null) core.recovery().unregister("network");
+
+        WebServerManager.stop();
+        CloudflareTunnelManager.detenerTunel();
+
+        Log.w(TAG, "ServerService destruido");
         super.onDestroy();
     }
 
-    private void registerNetworkRecovery(){ /* Lógica interna para registrar en PRUX CORE. */ }
-    
-    // Notifica al núcleo sobre cambios de estado (ej: network=RUNNING/ERROR).
-    private void reportCoreState(String key, String state) { PruxCore core = PruxCore.get(); if(core!=null) core.reportComponent(key, state, null);}
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Respaldo no exacto: no requiere SCHEDULE_EXACT_ALARM ni permiso especial.
+        try {
+            Context app = getApplicationContext();
+            Intent restartIntent = new Intent(app, ServerService.class);
+            PendingIntent restart = PendingIntent.getService(app, 701, restartIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            AlarmManager alarms = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+            if (alarms != null) {
+                long trigger = SystemClock.elapsedRealtime() + 5_000L;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, restart);
+                } else {
+                    alarms.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, restart);
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "No se pudo programar el respaldo tras quitar Recientes", error);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
 
+    private void registerNetworkRecovery() {
+        PruxCore core = PruxCore.get();
+        if (core == null) return;
+        core.recovery().register("network", () -> {
+            if (!serviceActive) return false;
+            try {
+                WebServerManager.stop();
+                WebServerManager.start(getApplicationContext());
+                running = true;
+                updateNotification();
+                CloudflareTunnelManager.iniciarTunel(getApplicationContext());
+                Log.i(TAG, "Servidor recuperado por PRUX CORE");
+                return true;
+            } catch (IOException error) {
+                Log.e(TAG, "Reintento de recuperación del servidor falló", error);
+                return false;
+            }
+        });
+    }
 
+    private void reportCoreState(String key, String state, String event) {
+        PruxCore core = PruxCore.get();
+        if (core != null) core.reportComponent(key, state, event, null);
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
 }
