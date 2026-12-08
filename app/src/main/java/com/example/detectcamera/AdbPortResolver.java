@@ -12,13 +12,10 @@ import androidx.annotation.NonNull;
 public final class AdbPortResolver {
 
     private static final String TAG = "AdbPortResolver";
-
     private static final String SETTING_ADB_WIFI_ENABLED = "adb_wifi_enabled";
     private static final String SETTING_ADB_WIFI_PORT    = "adb_wifi_port";
-
     private static final String PERM_WRITE_SECURE_SETTINGS =
             "android.permission.WRITE_SECURE_SETTINGS";
-
     private static final long ENABLE_WAIT_MS = 400L;
 
     private AdbPortResolver() {}
