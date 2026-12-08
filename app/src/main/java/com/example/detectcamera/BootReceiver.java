@@ -12,20 +12,23 @@ import androidx.core.content.ContextCompat;
 
 import com.example.detectcamera.core.PruxCore;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 
 public class BootReceiver extends BroadcastReceiver {
 
     private static final String TAG = "DetectCameraBoot";
 
-    private static final Set<String> BOOT_ACTIONS = Set.of(
+    // CORREGIDO: Set.of() es Java 9 / API 30+. HashSet para minSdk 26.
+    private static final Set<String> BOOT_ACTIONS = new HashSet<>(Arrays.asList(
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_LOCKED_BOOT_COMPLETED,
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON",
             "com.miui.intent.action.BOOT_COMPLETED"
-    );
+    ));
 
     @Override
     public void onReceive(Context context, Intent intent) {
