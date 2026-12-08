@@ -1,4 +1,3 @@
-
 package com.example.detectcamera;
 
 import android.content.Context;
@@ -57,7 +56,6 @@ public final class ScreenCaptureController {
     }
 
     public synchronized void start() {
-
         if (released || projectionStopped ||
                 mediaProjection == null ||
                 virtualDisplay != null) {
@@ -70,7 +68,6 @@ public final class ScreenCaptureController {
             registerProjectionCallback();
             createImageReader();
             createVirtualDisplay();
-
         } catch (Throwable t) {
             Log.e(TAG, "Error iniciando captura", t);
             release();
@@ -78,86 +75,53 @@ public final class ScreenCaptureController {
     }
 
     private void readDisplayMetrics() {
-
-        DisplayMetrics metrics =
-                context.getResources().getDisplayMetrics();
-
+        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
         width = Math.max(1, metrics.widthPixels);
         height = Math.max(1, metrics.heightPixels);
-
         densityDpi = Math.max(1, metrics.densityDpi);
 
         if (width > MAX_WIDTH) {
-
             int originalWidth = width;
-
             width = MAX_WIDTH;
-
-            height = Math.max(
-                    1,
-                    Math.round(height *
-                            (width / (float) originalWidth))
-            );
+            height = Math.max(1, Math.round(height * (width / (float) originalWidth)));
         }
     }
 
     private void createCaptureThread() {
-
         captureThread = new HandlerThread("PruxScreenCapture");
         captureThread.start();
-
-        captureHandler =
-                new Handler(captureThread.getLooper());
+        captureHandler = new Handler(captureThread.getLooper());
     }
 
     private void registerProjectionCallback() {
-
         projectionCallback = new MediaProjection.Callback() {
-
             @Override
             public void onStop() {
-
                 Log.w(TAG, "MediaProjection detenida");
-
                 projectionStopped = true;
-
                 release();
             }
         };
-
-        mediaProjection.registerCallback(
-                projectionCallback,
-                captureHandler
-        );
+        mediaProjection.registerCallback(projectionCallback, captureHandler);
     }
 
     private void createImageReader() {
-
         imageReader = ImageReader.newInstance(
                 width,
                 height,
                 PixelFormat.RGBA_8888,
                 2
         );
-
-        imageReader.setOnImageAvailableListener(
-                this::onImageAvailable,
-                captureHandler
-        );
+        imageReader.setOnImageAvailableListener(this::onImageAvailable, captureHandler);
     }
 
     private void createVirtualDisplay() {
-
-        int flags =
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR |
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
+        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR;
 
         Surface outputSurface = imageReader.getSurface();
 
         if (outputSurface == null || !outputSurface.isValid()) {
-            throw new IllegalStateException(
-                    "Surface de captura no válida"
-            );
+            throw new IllegalStateException("Surface de captura no válida");
         }
 
         virtualDisplay = mediaProjection.createVirtualDisplay(
@@ -172,176 +136,109 @@ public final class ScreenCaptureController {
         );
 
         if (virtualDisplay == null) {
-            throw new IllegalStateException(
-                    "No se pudo crear VirtualDisplay"
-            );
+            throw new IllegalStateException("No se pudo crear VirtualDisplay");
         }
     }
 
     private void onImageAvailable(ImageReader reader) {
-
-        if (released || projectionStopped) {
-            return;
-        }
+        if (released || projectionStopped) return;
 
         Image image = null;
-
         Bitmap fullBitmap = null;
         Bitmap cleanBitmap = null;
 
         try {
-
             image = reader.acquireLatestImage();
-
-            if (image == null) {
-                return;
-            }
-
-            if (released || projectionStopped) {
-                return;
-            }
+            if (image == null) return;
+            if (released || projectionStopped) return;
 
             Image.Plane[] planes = image.getPlanes();
-
-            if (planes == null || planes.length == 0) {
-                return;
-            }
+            if (planes == null || planes.length == 0) return;
 
             Image.Plane plane = planes[0];
-
             ByteBuffer buffer = plane.getBuffer();
-
-            if (buffer == null) {
-                return;
-            }
+            if (buffer == null) return;
 
             int imageWidth = image.getWidth();
             int imageHeight = image.getHeight();
-
             int pixelStride = plane.getPixelStride();
             int rowStride = plane.getRowStride();
 
-            if (imageWidth <= 0 ||
-                    imageHeight <= 0 ||
-                    pixelStride <= 0 ||
-                    rowStride <= 0) {
+            if (imageWidth <= 0 || imageHeight <= 0 ||
+                    pixelStride <= 0 || rowStride <= 0) {
                 return;
             }
 
-            long minimumRowBytes =
-                    (long) pixelStride * imageWidth;
-
+            long minimumRowBytes = (long) pixelStride * imageWidth;
             if (rowStride < minimumRowBytes) {
                 Log.w(TAG, "RowStride inválido");
                 return;
             }
 
-            int rowPadding =
-                    rowStride - (int) minimumRowBytes;
+            int rowPadding = rowStride - (int) minimumRowBytes;
+            int bitmapWidth = imageWidth + rowPadding / pixelStride;
+            long requiredBytes = (long) bitmapWidth * imageHeight * 4L;
 
-            int bitmapWidth =
-                    imageWidth + rowPadding / pixelStride;
-
-            long requiredBytes =
-                    (long) bitmapWidth * imageHeight * 4L;
-
-            if (requiredBytes <= 0 ||
-                    requiredBytes > Integer.MAX_VALUE) {
+            if (requiredBytes <= 0 || requiredBytes > Integer.MAX_VALUE) {
                 Log.w(TAG, "Tamaño de imagen inválido");
                 return;
             }
 
             ByteBuffer safeBuffer = buffer.duplicate();
-
             safeBuffer.rewind();
 
             if (safeBuffer.remaining() < requiredBytes) {
-
-                Log.w(
-                        TAG,
-                        "Buffer insuficiente: disponible=" +
-                                safeBuffer.remaining() +
-                                " requerido=" + requiredBytes
-                );
-
+                Log.w(TAG, "Buffer insuficiente: disponible=" +
+                        safeBuffer.remaining() + " requerido=" + requiredBytes);
                 return;
             }
 
             safeBuffer.limit((int) requiredBytes);
 
-            if (released || projectionStopped) {
-                return;
-            }
+            if (released || projectionStopped) return;
 
             fullBitmap = Bitmap.createBitmap(
                     bitmapWidth,
                     imageHeight,
                     Bitmap.Config.ARGB_8888
             );
-
             fullBitmap.copyPixelsFromBuffer(safeBuffer);
 
-            if (released || projectionStopped) {
-                return;
+            if (released || projectionStopped) return;
+
+            if (bitmapWidth == imageWidth) {
+                cleanBitmap = fullBitmap;
+            } else {
+                cleanBitmap = Bitmap.createBitmap(fullBitmap, 0, 0, imageWidth, imageHeight);
             }
 
-            cleanBitmap = Bitmap.createBitmap(
-                    fullBitmap,
-                    0,
-                    0,
-                    imageWidth,
-                    imageHeight
-            );
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(16 * 1024);
 
-            ByteArrayOutputStream baos =
-                    new ByteArrayOutputStream(16 * 1024);
-
-            if (cleanBitmap.compress(
-                    Bitmap.CompressFormat.JPEG,
-                    JPEG_QUALITY,
-                    baos)) {
-
+            if (cleanBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)) {
                 byte[] jpeg = baos.toByteArray();
-
-                if (jpeg.length > 0 &&
-                        webServer != null &&
-                        !released &&
-                        !projectionStopped) {
-
+                if (jpeg.length > 0 && webServer != null &&
+                        !released && !projectionStopped) {
                     webServer.actualizarFramePantalla(jpeg);
                 }
             }
 
         } catch (Throwable t) {
-
             Log.e(TAG, "Error procesando fotograma", t);
-
         } finally {
-
             if (image != null) {
-                try {
-                    image.close();
-                } catch (Throwable ignored) {}
+                try { image.close(); } catch (Throwable ignored) {}
             }
-
-            if (cleanBitmap != null) {
-                try {
-                    cleanBitmap.recycle();
-                } catch (Throwable ignored) {}
+            if (cleanBitmap != null && cleanBitmap != fullBitmap) {
+                try { cleanBitmap.recycle(); } catch (Throwable ignored) {}
             }
-
             if (fullBitmap != null) {
-                try {
-                    fullBitmap.recycle();
-                } catch (Throwable ignored) {}
+                try { fullBitmap.recycle(); } catch (Throwable ignored) {}
             }
         }
     }
 
     public synchronized boolean isRunning() {
-
-        return !released &&
-                !projectionStopped &&
+        return !released && !projectionStopped &&
                 virtualDisplay != null &&
                 imageReader != null &&
                 captureThread != null &&
@@ -349,25 +246,16 @@ public final class ScreenCaptureController {
     }
 
     public synchronized void release() {
-
-        if (released) {
-            return;
-        }
-
+        if (released) return;
         released = true;
 
         try {
-
             if (virtualDisplay != null) {
-
                 virtualDisplay.setSurface(null);
                 virtualDisplay.release();
-
                 virtualDisplay = null;
             }
-
         } catch (Throwable t) {
-
             Log.w(TAG, "Error liberando VirtualDisplay", t);
         }
 
@@ -375,20 +263,14 @@ public final class ScreenCaptureController {
         HandlerThread thread = captureThread;
 
         if (handler == null || thread == null) {
-
             cleanupResources();
-
             return;
         }
 
         if (Looper.myLooper() == thread.getLooper()) {
-
             cleanupResources();
-
         } else {
-
             boolean posted = handler.post(this::cleanupResources);
-
             if (!posted) {
                 Log.w(TAG, "Hilo de captura ya no acepta tareas");
             }
@@ -396,53 +278,31 @@ public final class ScreenCaptureController {
     }
 
     private synchronized void cleanupResources() {
-
         try {
-
             if (imageReader != null) {
-
-                imageReader.setOnImageAvailableListener(
-                        null,
-                        null
-                );
-
+                imageReader.setOnImageAvailableListener(null, null);
                 imageReader.close();
                 imageReader = null;
             }
-
         } catch (Throwable t) {
-
             Log.w(TAG, "Error cerrando ImageReader", t);
         }
 
         try {
-
-            if (projectionCallback != null &&
-                    mediaProjection != null) {
-
-                mediaProjection.unregisterCallback(
-                        projectionCallback
-                );
-
+            if (projectionCallback != null && mediaProjection != null) {
+                mediaProjection.unregisterCallback(projectionCallback);
                 projectionCallback = null;
             }
-
         } catch (Throwable ignored) {}
 
         try {
-
             if (captureThread != null) {
-
                 HandlerThread thread = captureThread;
-
                 captureThread = null;
                 captureHandler = null;
-
                 thread.quitSafely();
             }
-
         } catch (Throwable t) {
-
             Log.w(TAG, "Error cerrando hilo de captura", t);
         }
 
