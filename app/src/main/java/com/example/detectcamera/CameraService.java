@@ -30,10 +30,13 @@ import android.os.PowerManager;
 import android.util.Log;
 import android.view.Surface;
 import android.widget.Toast;
+
 import androidx.annotation.NonNull;
-import com.example.detectcamera.core.PruxCore;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
+
+import com.example.detectcamera.core.PruxCore;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -50,7 +53,6 @@ public class CameraService extends Service {
     private static final int PROJECTION_NOTIF_ID = 99;
     private static final int PUERTO_WEB = 8080;
 
-    // === Reintentos cámara ===
     private static final int MAX_REINTENTOS_CAMARA = 5;
     private static final long DELAY_REINTENTO_BASE_MS = 1500;
     private static final long DELAY_REINTENTO_MAX_MS = 60_000;
@@ -98,11 +100,7 @@ public class CameraService extends Service {
 
         try {
             Intent serverIntent = new Intent(this, ServerService.class);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serverIntent);
-            } else {
-                startService(serverIntent);
-            }
+            ContextCompat.startForegroundService(this, serverIntent);
         } catch (Throwable t) {
             Log.w("CameraService", "No se pudo asegurar ServerService", t);
         }
@@ -137,7 +135,14 @@ public class CameraService extends Service {
         if (esProyeccion) {
             cancelarNotificacionSolicitudProyeccion();
             int resultCode = intent.getIntExtra("EXTRA_RESULT_CODE", Activity.RESULT_CANCELED);
-            Intent data = intent.getParcelableExtra("EXTRA_DATA");
+
+            Intent data;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                data = intent.getParcelableExtra("EXTRA_DATA", Intent.class);
+            } else {
+                data = intent.getParcelableExtra("EXTRA_DATA");
+            }
+
             iniciarProyeccionPantalla(resultCode, data);
         } else if (intent != null) {
             String user = intent.getStringExtra("USER_PARAM");
@@ -161,61 +166,51 @@ public class CameraService extends Service {
                 .setOngoing(true)
                 .build();
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            int types = 0;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification);
+            return;
+        }
 
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+        int types = 0;
+
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED) {
+            types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+        }
+
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED) {
+            types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        }
+
+        if (incluirMediaProjection) {
+            types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        }
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+        }
+
+        try {
+            if (types != 0) {
+                startForeground(NOTIFICATION_ID, notification, types);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
             }
-
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-    // Android 10 o superior
-    if (incluirMediaProjection) {
-        types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
-    }
-
-    startForeground(
-        NOTIFICATION_ID,
-        notification,
-        types
-    );
-
-} else {
-    // Android 9, 8, 7 y anteriores
-    startForeground(
-        NOTIFICATION_ID,
-        notification
-    );
-}
-
-            if (Build.VERSION.SDK_INT >= 34) {
-                types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-            }
+        } catch (SecurityException e) {
+            Log.w("CameraService", "startForeground falló con types=" + types + ", reintentando", e);
+            PruxBackgroundBypass.aplicarExencionesBackground(this);
 
             try {
-                if (types != 0) {
-                    startForeground(NOTIFICATION_ID, notification, types);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIFICATION_ID, notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                 } else {
                     startForeground(NOTIFICATION_ID, notification);
                 }
-            } catch (SecurityException e) {
-                PruxBackgroundBypass.aplicarExencionesBackground(this);
-                try {
-                    if (Build.VERSION.SDK_INT >= 34) {
-                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification);
-                    }
-                } catch (Exception ex) {
-                    startForeground(NOTIFICATION_ID, notification);
-                }
+            } catch (Exception ex) {
+                startForeground(NOTIFICATION_ID, notification);
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
         }
     }
 
@@ -246,7 +241,8 @@ public class CameraService extends Service {
 
             if (MediaProjectionHelper.isPruxAdbAvailable(this)) {
                 MediaProjectionHelper.preparar(this);
-                MediaProjectionHelper.ejecutarComandoShell(this, "am start -n " + getPackageName() + "/.ProjectionActivity");
+                MediaProjectionHelper.ejecutarComandoShell(this,
+                        "am start -n " + getPackageName() + "/.ProjectionActivity");
             } else {
                 mostrarNotificacionSolicitudProyeccion();
             }
@@ -258,7 +254,8 @@ public class CameraService extends Service {
         pIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
         PendingIntent pendingIntent = PendingIntent.getActivity(
-                this, 0, pIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                this, 0, pIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification notification = new NotificationCompat.Builder(this, PROJECTION_CHANNEL_ID)
                 .setContentTitle("Solicitud de Transmisión de Pantalla")
@@ -317,9 +314,7 @@ public class CameraService extends Service {
             screenCaptureController = null;
         }
         if (activeMediaProjection != null) {
-            try {
-                activeMediaProjection.stop();
-            } catch (Exception ignored) {}
+            try { activeMediaProjection.stop(); } catch (Exception ignored) {}
             activeMediaProjection = null;
         }
         actualizarNotificacionYServicio(false);
@@ -341,7 +336,6 @@ public class CameraService extends Service {
             return;
         }
 
-        // Limpieza defensiva de restos de intentos anteriores
         liberarRecursosCamara();
 
         camaraAbriendo = true;
@@ -524,7 +518,6 @@ public class CameraService extends Service {
         final long delay;
         if (reintentosCamara < MAX_REINTENTOS_CAMARA) {
             reintentosCamara++;
-            // 1.5s, 3s, 6s, 12s, 24s (cap a 60s)
             delay = Math.min(
                     DELAY_REINTENTO_BASE_MS * (1L << (reintentosCamara - 1)),
                     DELAY_REINTENTO_MAX_MS);
@@ -634,8 +627,10 @@ public class CameraService extends Service {
 
     private void reportCoreState(String key, String state, String event) {
         PruxCore core = PruxCore.get();
-        if (core != null) core.setState(key, state);
-        if (core != null) core.publish(event, "CameraService", null);
+        if (core != null) {
+            core.setState(key, state);
+            core.publish(event, "CameraService", null);
+        }
     }
 
     @Override
