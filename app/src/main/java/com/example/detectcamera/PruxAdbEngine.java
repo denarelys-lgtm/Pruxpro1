@@ -2,6 +2,7 @@ package com.example.detectcamera;
 
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -13,10 +14,8 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
-import io.github.muntashirakon.adb.AdbPairingService;
 import io.github.muntashirakon.adb.AdbStream;
 
-/** Motor de conexión ADB inalámbrica para Prux. */
 public final class PruxAdbEngine {
     private static final String TAG = "PruxAdbEngine";
     private static final long AUTOCONNECT_TIMEOUT_MS = 60_000L;
@@ -31,7 +30,6 @@ public final class PruxAdbEngine {
     private volatile boolean monitoring = false;
     private volatile Thread monitorThread;
 
-    /** Callback único usado por MainActivity, BootReceiver y PruxPrivilegedBridge. */
     public interface Callback { void onResult(boolean ok, String message); }
 
     private PruxAdbEngine(Context context) {
@@ -57,26 +55,60 @@ public final class PruxAdbEngine {
                      @Nullable Callback callback) {
         new Thread(() -> {
             boolean ok = false;
-            String message = "Fallo desconocido";
+            String message;
+
             try {
-                AbsAdbConnectionManager manager =
-                        PruxAdbConnectionManager.getInstance(appContext);
-                AdbPairingService service = new AdbPairingService(host, port);
-                ok = manager.pair(service, code);
-                if (ok) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    // Android 8-10: sin TLS pairing. Fallback con root.
+                    ok = tryRootAdbFallback();
+                    message = ok
+                            ? "ADB activado por root (tcpip 5555)"
+                            : "Requiere Android 11+ o root para ADB inalámbrico";
+                } else {
+                    AbsAdbConnectionManager manager =
+                            PruxAdbConnectionManager.getInstance(appContext);
+                    manager.pair(host, port, code);
+                    ok = true;
                     try { manager.autoConnect(appContext, 15_000L); }
                     catch (Throwable ignored) {}
                     markConnected();
                     message = "Pareado correctamente";
-                } else {
-                    message = "Pareado rechazado";
                 }
             } catch (Throwable e) {
-                message = "Error: " + e.getMessage();
+                message = "Error: " + (e.getMessage() == null ? "desconocido" : e.getMessage());
                 Log.e(TAG, "pair() falló", e);
             }
+
             if (callback != null) callback.onResult(ok, message);
         }, "prux-adb-pair").start();
+    }
+
+    /** Fallback para Android 8-10: usa root para levantar adbd en 5555. */
+    private boolean tryRootAdbFallback() {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{
+                    "su", "-c",
+                    "setprop service.adb.tcp.port 5555; stop adbd; start adbd"
+            });
+            int exit = p.waitFor();
+            if (exit != 0) {
+                Log.w(TAG, "root fallback exit != 0 (" + exit + ")");
+                return false;
+            }
+            threadSleep(1500L);
+
+            AbsAdbConnectionManager manager =
+                    PruxAdbConnectionManager.getInstance(appContext);
+            boolean ok = manager.connect("127.0.0.1", 5555);
+            if (ok) markConnected();
+            return ok;
+        } catch (Throwable e) {
+            Log.e(TAG, "Root ADB fallback falló", e);
+            return false;
+        } finally {
+            if (p != null) p.destroy();
+        }
     }
 
     // -------------------------------------------------------------- reconnect
@@ -93,7 +125,7 @@ public final class PruxAdbEngine {
                 if (ok) markConnected(); else markDisconnected();
             } catch (Throwable e) {
                 ok = false;
-                message = "Error: " + e.getMessage();
+                message = "Error: " + (e.getMessage() == null ? "desconocido" : e.getMessage());
                 Log.e(TAG, "reconnect() falló", e);
                 markDisconnected();
             }
@@ -192,6 +224,10 @@ public final class PruxAdbEngine {
     private boolean ensureConnected(AbsAdbConnectionManager manager) {
         try { AdbPortResolver.enableWirelessDebugging(appContext); }
         catch (Throwable ignored) {}
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            if (tryRootAdbFallback()) return true;
+        }
 
         try {
             if (manager.autoConnect(appContext, AUTOCONNECT_TIMEOUT_MS)) {
