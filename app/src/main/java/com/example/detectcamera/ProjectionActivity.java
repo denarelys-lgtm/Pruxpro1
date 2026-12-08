@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
 import android.os.Bundle;
 
+import androidx.core.content.ContextCompat;
+
 public class ProjectionActivity extends Activity {
 
     private static final int REQUEST_CODE = 1001;
@@ -34,7 +36,12 @@ public class ProjectionActivity extends Activity {
                 serviceIntent.setAction("ACTION_START_PROJECTION");
                 serviceIntent.putExtra("EXTRA_RESULT_CODE", resultCode);
                 serviceIntent.putExtra("EXTRA_DATA", data);
-                startService(serviceIntent);
+
+                try {
+                    ContextCompat.startForegroundService(this, serviceIntent);
+                } catch (Throwable t) {
+                    startService(serviceIntent);
+                }
             }
         }
         finish();
