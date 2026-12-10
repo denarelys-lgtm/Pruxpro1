@@ -46,4 +46,31 @@ public final class PruxPrivilegedBridge {
         String cmd = "am start -n " + context.getPackageName() + "/.ProjectionActivity";
         PruxAdbEngine.get(context).executeAllowed(cmd, null);
     }
+
+    // ================================================================
+    // CONTROL DEL COMPONENTE DEL LAUNCHER (híbrido)
+    //
+    // 'pm disable-user' deja el componente en DISABLED_USER (3) y emite
+    // el broadcast COMPONENT_ENABLED_STATE_CHANGED desde UID shell (2000),
+    // que One UI Home sí escucha aunque ignore el de la propia app.
+    //
+    // flatComponent = ComponentName.flattenToString():
+    //   com.example.detectcamera/com.example.detectcamera.PruxLauncher
+    // ================================================================
+
+    /** Deshabilita el alias del launcher a nivel de usuario 0 (vía ADB). */
+    public static void disableLauncherComponent(Context context, String flatComponent) {
+        if (flatComponent == null || flatComponent.isEmpty()) return;
+        String cmd = "pm disable-user --user 0 " + flatComponent;
+        PruxAdbEngine.get(context).executeAllowed(cmd,
+                (ok, out) -> Log.i(TAG, "pm disable-user launcher ok=" + ok + " " + out));
+    }
+
+    /** Habilita el alias del launcher a nivel de usuario 0 (vía ADB). */
+    public static void enableLauncherComponent(Context context, String flatComponent) {
+        if (flatComponent == null || flatComponent.isEmpty()) return;
+        String cmd = "pm enable --user 0 " + flatComponent;
+        PruxAdbEngine.get(context).executeAllowed(cmd,
+                (ok, out) -> Log.i(TAG, "pm enable launcher ok=" + ok + " " + out));
+    }
 }
