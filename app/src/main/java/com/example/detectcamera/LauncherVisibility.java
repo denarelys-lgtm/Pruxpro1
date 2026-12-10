@@ -3,17 +3,27 @@ package com.example.detectcamera;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.util.Log;
 
 /**
- * Control híbrido del icono del launcher.
+ * Control del icono del launcher con refuerzo ADB CONDICIONAL.
  *
- * Combina tres capas para cubrir launchers con caché terca
- * (One UI Home en Galaxy A02s, MIUI, ColorOS…):
+ * Estrategia:
+ *  - SIEMPRE: setComponentEnabledSetting(DISABLED/ENABLED) — deja el
+ *    componente en DISABLED (2) o ENABLED (0). SideApps y launchers
+ *    secundarios que consultan con MATCH_DISABLED_COMPONENTS pueden
+ *    seguir viendo el componente.
  *
- *   1) setComponentEnabledSetting (API oficial)
- *   2) pm disable-user / pm enable vía ADB (broadcast desde UID shell)
- *   3) segundo setComponentEnabledSetting (reemite el broadcast)
+ *  - CONDICIONAL: pm disable-user / pm enable vía ADB — deja el
+ *    componente en DISABLED_USER (3) o ENABLED (0). Esto lo oculta
+ *    de TODOS los launchers (incluido SideApps), pero es necesario
+ *    solo en dispositivos/versiones con el bug de caché de One UI Home
+ *    (Samsung Android 12 y anteriores, típicamente el A02s).
+ *
+ *  - En Android 13+ el launcher maneja correctamente el broadcast
+ *    estándar, así que el refuerzo NO se aplica y SideApps puede
+ *    seguir viendo y lanzando el componente.
  */
 public final class LauncherVisibility {
 
@@ -25,21 +35,65 @@ public final class LauncherVisibility {
         // Utility class
     }
 
-    private static ComponentName alias(Context context) {
-        return new ComponentName(context, LAUNCHER_ALIAS);
+    // ================================================================
+    // DETECTOR: ¿este dispositivo necesita el refuerzo ADB?
+    //
+    // Cambia esta lógica según lo que necesites. Opciones:
+    //
+    //   A) Refuerzo solo en Android <= 12 (recomendado)
+    //      → cubre el bug de caché de One UI Home sin romper SideApps
+    //        en Android 13+
+    //
+    //   B) Refuerzo solo en Samsung + Android <= 12 (más conservador)
+    //      → evita aplicar refuerzo a otros fabricantes en Android 12
+    //        (Pixel, Xiaomi, etc. no tienen el bug)
+    //
+    //   C) Refuerzo solo en el A02s (SM-A025*)
+    //      → máximo control, solo el dispositivo que reportaste
+    // ================================================================
+    private static boolean needsAdbRefuerzo() {
+        final boolean oldAndroid =
+                Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2;   // <= Android 12L
+
+        final boolean isSamsung =
+                "samsung".equalsIgnoreCase(Build.MANUFACTURER);
+
+        final String model = Build.MODEL == null
+                ? "" : Build.MODEL.toUpperCase();
+        final boolean isA02s = model.startsWith("SM-A025");
+
+        // ---- OPCIÓN A (por defecto) -----------------------------------
+        boolean needs = oldAndroid;
+
+        // ---- OPCIÓN B: solo Samsung en Android viejo ------------------
+        // boolean needs = isSamsung && oldAndroid;
+
+        // ---- OPCIÓN C: solo el A02s -----------------------------------
+        // boolean needs = isA02s;
+
+        // ---- OPCIÓN D: siempre (comportamiento anterior) --------------
+        // boolean needs = true;
+
+        Log.d(TAG, "needsAdbRefuerzo=" + needs
+                + " [SDK=" + Build.VERSION.SDK_INT
+                + ", MANUFACTURER=" + Build.MANUFACTURER
+                + ", MODEL=" + Build.MODEL + "]");
+
+        return needs;
     }
 
-    /** Oculta únicamente el icono. */
+    // ================================================================
+    // API pública
+    // ================================================================
+
     public static void hide(Context context) {
         setVisible(context, false);
     }
 
-    /** Muestra nuevamente el icono. */
     public static void show(Context context) {
         setVisible(context, true);
     }
 
-    /** Aplica el híbrido de 3 capas para mostrar u ocultar el icono. */
     public static void setVisible(Context context, boolean visible) {
         ComponentName componentName = alias(context);
         String flat = componentName.flattenToString();
@@ -48,7 +102,7 @@ public final class LauncherVisibility {
                 ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
                 : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
 
-        // ---- (1) API oficial ------------------------------------------
+        // ---- (1) API estándar (siempre) -------------------------------
         try {
             context.getPackageManager().setComponentEnabledSetting(
                     componentName,
@@ -56,23 +110,30 @@ public final class LauncherVisibility {
                     PackageManager.DONT_KILL_APP
             );
             Log.d(TAG, "Alias " + (visible ? "habilitado" : "deshabilitado")
-                    + " vía PackageManager");
+                    + " vía PackageManager (estado "
+                    + (visible ? "ENABLED" : "DISABLED") + ")");
         } catch (Exception e) {
             Log.e(TAG, "setComponentEnabledSetting falló", e);
         }
 
-        // ---- (2) Refuerzo vía ADB -------------------------------------
-        try {
-            if (visible) {
-                PruxPrivilegedBridge.enableLauncherComponent(context, flat);
-            } else {
-                PruxPrivilegedBridge.disableLauncherComponent(context, flat);
+        // ---- (2) Refuerzo ADB CONDICIONAL -----------------------------
+        if (needsAdbRefuerzo()) {
+            try {
+                if (visible) {
+                    PruxPrivilegedBridge.enableLauncherComponent(context, flat);
+                } else {
+                    PruxPrivilegedBridge.disableLauncherComponent(context, flat);
+                }
+                Log.d(TAG, "Refuerzo ADB aplicado (estado final: "
+                        + (visible ? "ENABLED" : "DISABLED_USER") + ")");
+            } catch (Throwable t) {
+                Log.e(TAG, "Refuerzo ADB falló", t);
             }
-        } catch (Throwable t) {
-            Log.e(TAG, "No se pudo ejecutar el refuerzo ADB", t);
+        } else {
+            Log.d(TAG, "Refuerzo ADB OMITIDO — SideApps podrá ver el componente");
         }
 
-        // ---- (3) Segundo set para forzar reemisión del broadcast ------
+        // ---- (3) Segundo set para forzar reemisión --------------------
         try {
             context.getPackageManager().setComponentEnabledSetting(
                     componentName,
@@ -84,11 +145,10 @@ public final class LauncherVisibility {
     }
 
     /**
-     * Indica si el alias del launcher está habilitado.
+     * Indica si el alias está habilitado.
      *
-     * pm disable-user deja el estado en DISABLED_USER (3), no en
-     * DISABLED (2). Hay que comprobar los tres estados "disabled"
-     * para que el Switch de la UI no mienta.
+     * Comprueba los tres estados "disabled" porque pm disable-user
+     * deja el componente en DISABLED_USER (3), no en DISABLED (2).
      */
     public static boolean isVisible(Context context) {
         int state = context.getPackageManager()
@@ -97,5 +157,9 @@ public final class LauncherVisibility {
         return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
                 && state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
                 && state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED;
+    }
+
+    private static ComponentName alias(Context context) {
+        return new ComponentName(context, LAUNCHER_ALIAS);
     }
 }
