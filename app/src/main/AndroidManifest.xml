@@ -36,15 +36,11 @@
         android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar"
         tools:ignore="MissingApplicationIcon">
 
+        <!-- MainActivity SIN intent-filter: solo el alias es lanzable desde el launcher.
+             Al deshabilitar el alias, no queda ninguna actividad MAIN visible. -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.INFO" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity>
+            android:exported="false" />
 
         <activity-alias
             android:name=".PruxLauncher"
