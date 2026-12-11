@@ -1,8 +1,9 @@
-
 package com.example.detectcamera;
 
 import android.content.Context;
 import android.os.Build;
+import android.util.Base64;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -26,6 +27,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -34,517 +36,507 @@ import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
+import java.security.cert.CertificateNotYetValidException;
+import java.security.cert.X509Certificate;
+import java.security.spec.InvalidKeySpecException;
 import java.security.spec.PKCS8EncodedKeySpec;
-import java.util.Base64;
+import java.util.Arrays;
 import java.util.Date;
 
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
 
-public final class PruxAdbConnectionManager
-        extends AbsAdbConnectionManager {
+/**
+ * Owns Prux's ADB identity.
+ *
+ * <p><b>Objetivo de diseño:</b> emparejar una única vez y funcionar de por vida.
+ * La identidad RSA nunca se regenera por decisión del código; solo se crea si
+ * no existe, o si el usuario invoca explícitamente {@link #forceResetIdentity}.
+ *
+ * <p><b>Reglas inviolables:</b>
+ * <ul>
+ *   <li>Nunca borrar ni sobrescribir una identidad existente sin acción del usuario.</li>
+ *   <li>Nunca fallar la carga por expiración del certificado (el daemon ADB no la valida).</li>
+ *   <li>Nunca dejar al usuario atascado sin salida: {@link #forceResetIdentity} es la puerta.</li>
+ *   <li>Persistencia atómica: la clave y el certificado se publican juntos o no se publican.</li>
+ *   <li>Compatible con todas las versiones de Android que soportan EncryptedFile (API 23+).</li>
+ * </ul>
+ */
+public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
 
-    private static final String CERT_FILE =
-            "prux_adb_cert.pem";
+    private static final String TAG = "PruxAdb";
 
-    private static final String KEY_FILE =
-            "prux_adb_private.key";
+    // ---- Archivos ----
+    private static final String CERT_FILE      = "prux_adb_cert.pem";
+    private static final String KEY_FILE       = "prux_adb_private.key";
+    private static final String CERT_TEMP_FILE = "prux_adb_cert.pem.tmp";
 
-    private static final String CERT_TEMP_FILE =
-            "prux_adb_cert.pem.tmp";
+    // ---- Criptografía ----
+    private static final String BC_PROVIDER    = "BC";
+    private static final String CERT_ALGORITHM = "SHA256withRSA";
+    private static final String KEY_ALGORITHM  = "RSA";
+    private static final int    KEY_SIZE_BITS  = 2048;
 
-    private static final String CERT_ALGORITHM =
-            "SHA512withRSA";
+    /**
+     * 100 años. El daemon ADB no valida la expiración, así que el certificado
+     * es funcionalmente eterno. Esto elimina la bomba de expiración a 10 años.
+     */
+    private static final long   VALIDITY_MS    = 100L * 365L * 24L * 60L * 60L * 1000L;
 
-    private static final String KEY_ALGORITHM =
-            "RSA";
+    // ---- Identidad ----
+    private static final String DEVICE_NAME  = "Prux";
+    private static final String CERT_SUBJECT = "CN=Prux";
 
-    private static final int KEY_SIZE_BITS = 2048;
+    // ---- PEM ----
+    private static final int    PEM_LINE_WIDTH = 64;
 
-    private static final long VALIDITY_MS =
-            3650L * 24L * 60L * 60L * 1000L;
-
-    private static final String DEVICE_NAME = "Prux";
-
-    private static final String CERT_SUBJECT =
-            "CN=Prux";
-
-    private static final Base64.Encoder PEM_ENCODER =
-            Base64.getMimeEncoder(64, new byte[]{'\n'});
-
-    private static final SecureRandom SECURE_RANDOM =
-            new SecureRandom();
+    // ---- Misc ----
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private static volatile PruxAdbConnectionManager instance;
 
-    private final PrivateKey privateKey;
-
+    private final PrivateKey  privateKey;
     private final Certificate certificate;
 
-    public static PruxAdbConnectionManager getInstance(
-            @NonNull Context context) throws Exception {
+    // ---------------------------------------------------------------------
+    // Excepción de dominio
+    // ---------------------------------------------------------------------
 
-        if (instance == null) {
+    /**
+     * Error al crear, cargar o validar la identidad ADB.
+     *
+     * <p>El llamador debe asumir que, ante esta excepción, la única salida es
+     * invocar {@link #forceResetIdentity(Context)} (con consentimiento del usuario)
+     * y volver a emparejar. <b>No</b> se debe reintentar en bucle.
+     */
+    public static final class AdbIdentityException extends Exception {
+        public AdbIdentityException(@NonNull String message, @Nullable Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Singleton
+    // ---------------------------------------------------------------------
+
+    public static PruxAdbConnectionManager getInstance(@NonNull Context context)
+            throws AdbIdentityException {
+
+        PruxAdbConnectionManager local = instance;
+        if (local == null) {
             synchronized (PruxAdbConnectionManager.class) {
-                if (instance == null) {
-                    Context appContext =
-                            context.getApplicationContext();
-
-                    PruxAdbConnectionManager created =
-                            new PruxAdbConnectionManager(appContext);
-
-                    instance = created;
+                local = instance;
+                if (local == null) {
+                    local = new PruxAdbConnectionManager(context.getApplicationContext());
+                    instance = local;
                 }
             }
         }
-
-        return instance;
+        return local;
     }
 
-    private PruxAdbConnectionManager(Context context)
-            throws Exception {
+    /**
+     * Borra la identidad persistida. <b>Destruye el pairing</b>: el usuario
+     * tendrá que volver a emparejar por código en el dispositivo Android.
+     *
+     * <p>Úsalo solo cuando:
+     * <ul>
+     *   <li>{@link #getInstance} lanzó {@link AdbIdentityException}, y</li>
+     *   <li>el usuario aceptó explícitamente re-emparejar.</li>
+     * </ul>
+     */
+    public static synchronized void forceResetIdentity(@NonNull Context context) {
+        Context app = context.getApplicationContext();
+        File dir = app.getFilesDir();
+        deleteQuietly(new File(dir, KEY_FILE));
+        deleteQuietly(new File(dir, CERT_FILE));
+        deleteQuietly(new File(dir, CERT_TEMP_FILE));
+        resetInstance();
+        Log.w(TAG, "Identidad ADB eliminada. Se requiere re-emparejamiento.");
+    }
 
-        setApi(Build.VERSION.SDK_INT);
-
-        File certFile =
-                new File(context.getFilesDir(), CERT_FILE);
-
-        File keyFile =
-                new File(context.getFilesDir(), KEY_FILE);
-
-        boolean certExists = certFile.isFile();
-        boolean keyExists = keyFile.isFile();
-
-        PrivateKey loadedPrivateKey;
-        Certificate loadedCertificate;
-
-        if (certExists && keyExists) {
-
-            loadedPrivateKey = readPrivateKey(context);
-            loadedCertificate = readCertificate(context);
-
-            if (loadedPrivateKey == null ||
-                    loadedCertificate == null) {
-                throw new IOException(
-                        "No se pudo recuperar la identidad ADB de PRUX."
-                );
+    /** Cierra la conexión ADB y descarta el singleton. */
+    public static synchronized void resetInstance() {
+        PruxAdbConnectionManager local = instance;
+        if (local != null) {
+            try {
+                local.close();
+            } catch (IOException e) {
+                Log.w(TAG, "Error cerrando la conexión ADB", e);
             }
-
-            validateIdentity(
-                    loadedPrivateKey,
-                    loadedCertificate
-            );
-
-        } else if (certExists || keyExists) {
-
-            throw new IOException(
-                    "La identidad ADB de PRUX está incompleta. " +
-                    "Falta el certificado o la clave privada. " +
-                    "No se generará una identidad nueva automáticamente."
-            );
-
-        } else {
-
-            KeyPair pair = generateKeyPair();
-
-            loadedPrivateKey = pair.getPrivate();
-
-            loadedCertificate = createCertificate(
-                    pair.getPublic(),
-                    loadedPrivateKey
-            );
-
-            validateIdentity(
-                    loadedPrivateKey,
-                    loadedCertificate
-            );
-
-            persistNewIdentity(
-                    context,
-                    loadedPrivateKey,
-                    loadedCertificate
-            );
-        }
-
-        this.privateKey = loadedPrivateKey;
-        this.certificate = loadedCertificate;
-    }
-
-    @NonNull
-    @Override
-    protected PrivateKey getPrivateKey() {
-        return privateKey;
-    }
-
-    @NonNull
-    @Override
-    protected Certificate getCertificate() {
-        return certificate;
-    }
-
-    @NonNull
-    @Override
-    protected String getDeviceName() {
-        return DEVICE_NAME;
-    }
-
-    private static KeyPair generateKeyPair()
-            throws Exception {
-
-        KeyPairGenerator generator =
-                KeyPairGenerator.getInstance(KEY_ALGORITHM);
-
-        generator.initialize(
-                KEY_SIZE_BITS,
-                SECURE_RANDOM
-        );
-
-        return generator.generateKeyPair();
-    }
-
-    private static Certificate createCertificate(
-            PublicKey publicKey,
-            PrivateKey privateKey) throws Exception {
-
-        long now = System.currentTimeMillis();
-
-        Date notBefore = new Date(now - 60_000L);
-        Date notAfter = new Date(now + VALIDITY_MS);
-
-        X500Name subject = new X500Name(CERT_SUBJECT);
-
-        BigInteger serial =
-                new BigInteger(160, SECURE_RANDOM);
-
-        if (serial.signum() <= 0) {
-            serial = serial.negate().add(BigInteger.ONE);
-        }
-
-        JcaX509v3CertificateBuilder builder =
-                new JcaX509v3CertificateBuilder(
-                        subject,
-                        serial,
-                        notBefore,
-                        notAfter,
-                        subject,
-                        publicKey
-                );
-
-        JcaX509ExtensionUtils extensionUtils =
-                new JcaX509ExtensionUtils();
-
-        builder.addExtension(
-                Extension.subjectKeyIdentifier,
-                false,
-                extensionUtils.createSubjectKeyIdentifier(publicKey)
-        );
-
-        ContentSigner signer =
-                new JcaContentSignerBuilder(CERT_ALGORITHM)
-                        .build(privateKey);
-
-        return new JcaX509CertificateConverter()
-                .getCertificate(builder.build(signer));
-    }
-
-    private static void validateIdentity(
-            PrivateKey privateKey,
-            Certificate certificate) throws Exception {
-
-        if (!(certificate instanceof java.security.cert.X509Certificate)) {
-            throw new SecurityException(
-                    "El certificado ADB no es X.509."
-            );
-        }
-
-        java.security.cert.X509Certificate x509 =
-                (java.security.cert.X509Certificate) certificate;
-
-        x509.checkValidity();
-        x509.verify(x509.getPublicKey());
-
-        if (!"RSA".equalsIgnoreCase(
-                x509.getPublicKey().getAlgorithm())) {
-            throw new SecurityException(
-                    "El certificado no utiliza RSA."
-            );
-        }
-
-        if (!"RSA".equalsIgnoreCase(privateKey.getAlgorithm())) {
-            throw new SecurityException(
-                    "La clave privada no utiliza RSA."
-            );
-        }
-
-        byte[] challenge = new byte[64];
-        SECURE_RANDOM.nextBytes(challenge);
-
-        Signature signer =
-                Signature.getInstance(CERT_ALGORITHM);
-
-        signer.initSign(privateKey);
-        signer.update(challenge);
-
-        byte[] signedChallenge = signer.sign();
-
-        Signature verifier =
-                Signature.getInstance(CERT_ALGORITHM);
-
-        verifier.initVerify(x509.getPublicKey());
-        verifier.update(challenge);
-
-        if (!verifier.verify(signedChallenge)) {
-            throw new SecurityException(
-                    "La clave privada no corresponde " +
-                    "al certificado ADB almacenado."
-            );
+            instance = null;
         }
     }
 
-    @Nullable
-    private static Certificate readCertificate(
-            Context context) throws Exception {
+    // ---------------------------------------------------------------------
+    // Constructor
+    // ---------------------------------------------------------------------
 
-        File file =
-                new File(context.getFilesDir(), CERT_FILE);
-
-        if (!file.isFile()) {
-            return null;
-        }
-
-        try (InputStream input = new FileInputStream(file)) {
-            return CertificateFactory
-                    .getInstance("X.509")
-                    .generateCertificate(input);
-        }
-    }
-
-    private static void writeCertificate(
-            File file,
-            Certificate certificate) throws Exception {
-
-        try (FileOutputStream output =
-                     new FileOutputStream(file)) {
-
-            output.write(
-                    "-----BEGIN CERTIFICATE-----\n"
-                            .getBytes(StandardCharsets.US_ASCII)
-            );
-
-            output.write(
-                    PEM_ENCODER.encode(certificate.getEncoded())
-            );
-
-            output.write(
-                    "\n-----END CERTIFICATE-----\n"
-                            .getBytes(StandardCharsets.US_ASCII)
-            );
-
-            output.flush();
-            output.getFD().sync();
-        }
-    }
-
-    @Nullable
-    private static PrivateKey readPrivateKey(
-            Context context) throws Exception {
-
-        File file =
-                new File(context.getFilesDir(), KEY_FILE);
-
-        if (!file.isFile()) {
-            return null;
-        }
-
-        byte[] encoded;
-
-        try (InputStream input =
-                     openEncrypted(context, KEY_FILE)
-                             .openFileInput()) {
-
-            encoded = readAll(input);
+    private PruxAdbConnectionManager(@NonNull Context context) throws AdbIdentityException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            throw new AdbIdentityException(
+                    "Prux requiere Android 6.0+ para proteger la clave ADB.", null);
         }
 
         try {
-            return KeyFactory.getInstance(KEY_ALGORITHM)
-                    .generatePrivate(
-                            new PKCS8EncodedKeySpec(encoded)
-                    );
-        } finally {
-            java.util.Arrays.fill(encoded, (byte) 0);
+            setApi(Build.VERSION.SDK_INT);
+        } catch (Throwable t) {
+            throw new AdbIdentityException("No se pudo inicializar ADB.", t);
+        }
+
+        File dir      = context.getFilesDir();
+        File certFile = new File(dir, CERT_FILE);
+        File keyFile  = new File(dir, KEY_FILE);
+
+        boolean certExists = certFile.isFile();
+        boolean keyExists  = keyFile.isFile();
+
+        PrivateKey  pk;
+        Certificate ct;
+
+        if (certExists && keyExists) {
+            // -------- Carga normal (camino esperado en el 99.99% de arranques)
+            try {
+                pk = readPrivateKey(context);
+                ct = readCertificate(context);
+                if (pk == null || ct == null) {
+                    throw new IOException("Archivos presentes pero ilegibles.");
+                }
+                validateIdentity(pk, ct, /* warnOnExpiry = */ true);
+            } catch (Exception e) {
+                throw new AdbIdentityException(
+                        "La identidad ADB está corrupta o el Keystore ya no la descifra. " +
+                        "Se requiere re-emparejar (forceResetIdentity).", e);
+            }
+        } else if (certExists || keyExists) {
+            // -------- Estado parcial: fallo catastrófico previo
+            throw new AdbIdentityException(
+                    "Identidad ADB incompleta (falta certificado o clave). " +
+                    "Se requiere re-emparejar (forceResetIdentity).", null);
+        } else {
+            // -------- Primer arranque: generar
+            try {
+                KeyPair pair = generateKeyPair();
+                pk = pair.getPrivate();
+                ct = createCertificate(pair.getPublic(), pk);
+                validateIdentity(pk, ct, /* warnOnExpiry = */ false);
+                persistNewIdentity(context, pk, ct);
+            } catch (Exception e) {
+                throw new AdbIdentityException(
+                        "No se pudo generar la identidad ADB inicial.", e);
+            }
+        }
+
+        this.privateKey  = pk;
+        this.certificate = ct;
+        Log.i(TAG, "Identidad ADB lista (" + KEY_SIZE_BITS + "-bit RSA).");
+    }
+
+    // ---------------------------------------------------------------------
+    // Contrato de AbsAdbConnectionManager
+    // ---------------------------------------------------------------------
+
+    @NonNull @Override protected PrivateKey  getPrivateKey()  { return privateKey; }
+    @NonNull @Override protected Certificate getCertificate() { return certificate; }
+    @NonNull @Override protected String      getDeviceName()  { return DEVICE_NAME; }
+
+    /** Libera la conexión ADB. */
+    @Override
+    public void close() throws IOException {
+        disconnect();
+    }
+
+    // ---------------------------------------------------------------------
+    // Generación y validación
+    // ---------------------------------------------------------------------
+
+    @NonNull
+    private static KeyPair generateKeyPair() throws GeneralSecurityException {
+        KeyPairGenerator gen = KeyPairGenerator.getInstance(KEY_ALGORITHM);
+        gen.initialize(KEY_SIZE_BITS, SECURE_RANDOM);
+        return gen.generateKeyPair();
+    }
+
+    @NonNull
+    private static Certificate createCertificate(@NonNull PublicKey pub,
+                                                 @NonNull PrivateKey priv)
+            throws GeneralSecurityException {
+
+        long now = System.currentTimeMillis();
+        Date notBefore = new Date(now - 60_000L);
+        Date notAfter  = new Date(now + VALIDITY_MS);
+
+        X500Name subject = new X500Name(CERT_SUBJECT);
+        BigInteger serial = new BigInteger(160, SECURE_RANDOM);
+
+        try {
+            JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+                    subject, serial, notBefore, notAfter, subject, pub);
+
+            JcaX509ExtensionUtils ext = new JcaX509ExtensionUtils();
+            builder.addExtension(
+                    Extension.subjectKeyIdentifier, false,
+                    ext.createSubjectKeyIdentifier(pub));
+
+            ContentSigner signer = new JcaContentSignerBuilder(CERT_ALGORITHM)
+                    .setProvider(BC_PROVIDER)
+                    .build(priv);
+
+            return new JcaX509CertificateConverter()
+                    .setProvider(BC_PROVIDER)
+                    .getCertificate(builder.build(signer));
+        } catch (GeneralSecurityException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new GeneralSecurityException("Error creando certificado X.509", e);
         }
     }
 
-    private static void writePrivateKey(
-            Context context,
-            PrivateKey key) throws Exception {
+    /**
+     * Valida que la clave privada corresponde al certificado y que ambos son
+     * utilizables para ADB.
+     *
+     * <p><b>Nota crítica:</b> la expiración del certificado NO es un error. El
+     * daemon ADB solo hace challenge-response con la pubkey; nunca comprueba
+     * {@code notAfter}. La expiración se registra como warning para diagnóstico,
+     * pero jamás bloquea la carga.
+     */
+    private static void validateIdentity(@NonNull PrivateKey priv,
+                                         @NonNull Certificate cert,
+                                         boolean warnOnExpiry) throws Exception {
 
-        byte[] encoded = key.getEncoded();
+        if (!(cert instanceof X509Certificate)) {
+            throw new SecurityException("El certificado ADB no es X.509.");
+        }
+        X509Certificate x509 = (X509Certificate) cert;
 
-        if (encoded == null || encoded.length == 0) {
+        // Verify autofirma
+        x509.verify(x509.getPublicKey());
+
+        if (!"RSA".equalsIgnoreCase(x509.getPublicKey().getAlgorithm())) {
+            throw new SecurityException("El certificado no usa RSA.");
+        }
+        if (!"RSA".equalsIgnoreCase(priv.getAlgorithm())) {
+            throw new SecurityException("La clave privada no usa RSA.");
+        }
+
+        // Challenge-response: prueba criptográfica de correspondencia.
+        byte[] challenge = new byte[64];
+        SECURE_RANDOM.nextBytes(challenge);
+
+        Signature signer = Signature.getInstance(CERT_ALGORITHM);
+        signer.initSign(priv);
+        signer.update(challenge);
+        byte[] signed = signer.sign();
+
+        Signature verifier = Signature.getInstance(CERT_ALGORITHM);
+        verifier.initVerify(x509.getPublicKey());
+        verifier.update(challenge);
+        if (!verifier.verify(signed)) {
             throw new SecurityException(
-                    "No se pudo exportar la clave privada RSA."
-            );
+                    "La clave privada no corresponde al certificado ADB.");
         }
 
-        try (OutputStream output =
-                     openEncrypted(context, KEY_FILE)
-                             .openFileOutput()) {
-
-            output.write(encoded);
-            output.flush();
-
-        } finally {
-            java.util.Arrays.fill(encoded, (byte) 0);
+        // Expiración: solo informativo, nunca bloqueante.
+        if (warnOnExpiry) {
+            try {
+                x509.checkValidity();
+            } catch (CertificateExpiredException | CertificateNotYetValidException e) {
+                Log.w(TAG, "Certificado ADB fuera de ventana de validez " +
+                        "(funcional igualmente para ADB).", e);
+            }
         }
     }
 
-    // CORREGIDO:
-    // La clave cifrada se crea directamente con su nombre definitivo.
-    // Nunca se renombra un archivo cifrado con EncryptedFile.
+    // ---------------------------------------------------------------------
+    // Persistencia atómica
+    // ---------------------------------------------------------------------
 
-    private static void persistNewIdentity(
-            Context context,
-            PrivateKey privateKey,
-            Certificate certificate) throws Exception {
+    /**
+     * Publica la identidad nueva de forma atómica:
+     * <ol>
+     *   <li>Certificado → archivo temporal (no cifrado, rename es seguro).</li>
+     *   <li>Clave privada → archivo definitivo cifrado (EncryptedFile liga el
+     *       cifrado al nombre; renombrar lo invalidaría).</li>
+     *   <li>Verificación leyendo de vuelta y validando challenge-response.</li>
+     *   <li>Rename del certificado temporal → definitivo.</li>
+     *   <li>En cualquier fallo: cleanup para no dejar basura.</li>
+     * </ol>
+     */
+    private static void persistNewIdentity(@NonNull Context ctx,
+                                           @NonNull PrivateKey priv,
+                                           @NonNull Certificate cert) throws Exception {
 
-        File directory = context.getFilesDir();
-
-        File certFinal =
-                new File(directory, CERT_FILE);
-
-        File keyFinal =
-                new File(directory, KEY_FILE);
-
-        File certTemp =
-                new File(directory, CERT_TEMP_FILE);
+        File dir      = ctx.getFilesDir();
+        File certFinal = new File(dir, CERT_FILE);
+        File keyFinal  = new File(dir, KEY_FILE);
+        File certTemp  = new File(dir, CERT_TEMP_FILE);
 
         if (certFinal.exists() || keyFinal.exists()) {
             throw new IOException(
-                    "Ya existe una identidad ADB. " +
-                    "Se cancela la generación para protegerla."
-            );
+                    "Ya existe una identidad ADB. Se cancela la generación para protegerla.");
         }
 
         deleteIfExists(certTemp);
 
         try {
+            // 1) Certificado a temporal
+            writeCertificate(certTemp, cert);
 
-            // El certificado puede escribirse temporalmente
-            // porque no está cifrado con EncryptedFile.
+            // 2) Clave privada directa a su nombre definitivo (EncryptedFile)
+            writePrivateKey(ctx, priv);
 
-            writeCertificate(certTemp, certificate);
-
-            // La clave privada se cifra usando directamente
-            // el nombre definitivo KEY_FILE.
-
-            writePrivateKey(context, privateKey);
-
-            // Verificar leyendo con el mismo nombre utilizado
-            // durante el cifrado.
-
-            PrivateKey verificationKey =
-                    readPrivateKey(context);
-
+            // 3) Verificación end-to-end
+            PrivateKey verificationKey = readPrivateKey(ctx);
             if (verificationKey == null) {
-                throw new SecurityException(
-                        "No se pudo verificar la clave privada ADB."
-                );
+                throw new SecurityException("No se pudo releer la clave privada recién escrita.");
             }
+            validateIdentity(verificationKey, cert, /* warnOnExpiry = */ false);
 
-            validateIdentity(
-                    verificationKey,
-                    certificate
-            );
-
-            // Solo se renombra el certificado sin cifrar.
-
+            // 4) Publicación atómica del certificado
             moveNewFile(certTemp, certFinal);
 
         } catch (Exception e) {
-
-            deleteIfExists(certTemp);
-
-            // Eliminar la clave creada en esta operación
-            // si el certificado definitivo aún no se publicó.
-
+            deleteQuietly(certTemp);
             if (!certFinal.exists()) {
-                deleteIfExists(keyFinal);
+                deleteQuietly(keyFinal);
             }
-
             throw e;
         }
     }
 
-    private static EncryptedFile openEncrypted(
-            Context context,
-            String fileName) throws Exception {
+    // ---------------------------------------------------------------------
+    // I/O del certificado (PEM público)
+    // ---------------------------------------------------------------------
 
-        MasterKey masterKey =
-                new MasterKey.Builder(context)
-                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                        .build();
+    @Nullable
+    private static Certificate readCertificate(@NonNull Context ctx) throws Exception {
+        File f = new File(ctx.getFilesDir(), CERT_FILE);
+        if (!f.isFile()) return null;
+
+        try (InputStream in = new FileInputStream(f)) {
+            return CertificateFactory.getInstance("X.509").generateCertificate(in);
+        }
+    }
+
+    private static void writeCertificate(@NonNull File file,
+                                         @NonNull Certificate cert)
+            throws IOException, CertificateEncodingException {
+
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write("-----BEGIN CERTIFICATE-----\n".getBytes(StandardCharsets.US_ASCII));
+            out.write(pemEncode(cert.getEncoded()));
+            out.write("-----END CERTIFICATE-----\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            out.getFD().sync();
+        }
+    }
+
+    /** PEM compatible con todas las API (android.util.Base64, no java.util). */
+    @NonNull
+    private static byte[] pemEncode(@NonNull byte[] der) {
+        String b64 = Base64.encodeToString(der, Base64.NO_WRAP);
+        StringBuilder sb = new StringBuilder(b64.length() + b64.length() / PEM_LINE_WIDTH + 2);
+        for (int i = 0; i < b64.length(); i += PEM_LINE_WIDTH) {
+            sb.append(b64, i, Math.min(i + PEM_LINE_WIDTH, b64.length())).append('\n');
+        }
+        return sb.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    // ---------------------------------------------------------------------
+    // I/O de la clave privada (Keystore-backed, AES-256-GCM)
+    // ---------------------------------------------------------------------
+
+    @Nullable
+    private static PrivateKey readPrivateKey(@NonNull Context ctx) throws Exception {
+        File f = new File(ctx.getFilesDir(), KEY_FILE);
+        if (!f.isFile()) return null;
+
+        byte[] encoded;
+        try (InputStream in = openEncrypted(ctx, KEY_FILE).openFileInput()) {
+            encoded = readAll(in);
+        }
+
+        if (encoded.length < 2 || encoded[0] != 0x30) {
+            Arrays.fill(encoded, (byte) 0);
+            throw new InvalidKeySpecException("PKCS#8 DER inválido");
+        }
+
+        try {
+            return KeyFactory.getInstance(KEY_ALGORITHM)
+                    .generatePrivate(new PKCS8EncodedKeySpec(encoded));
+        } finally {
+            Arrays.fill(encoded, (byte) 0);
+        }
+    }
+
+    private static void writePrivateKey(@NonNull Context ctx, @NonNull PrivateKey key)
+            throws Exception {
+        byte[] encoded = key.getEncoded();
+        if (encoded == null || encoded.length == 0) {
+            throw new SecurityException("No se pudo exportar la clave privada RSA.");
+        }
+        try (OutputStream out = openEncrypted(ctx, KEY_FILE).openFileOutput()) {
+            out.write(encoded);
+            out.flush();
+        } finally {
+            Arrays.fill(encoded, (byte) 0);
+        }
+    }
+
+    @NonNull
+    private static EncryptedFile openEncrypted(@NonNull Context ctx,
+                                               @NonNull String fileName) throws Exception {
+        MasterKey masterKey = new MasterKey.Builder(ctx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build();
 
         return new EncryptedFile.Builder(
-                context,
-                new File(context.getFilesDir(), fileName),
+                ctx,
+                new File(ctx.getFilesDir(), fileName),
                 masterKey,
-                EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
-        ).build();
+                EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB)
+                .build();
     }
 
-    private static byte[] readAll(
-            InputStream input) throws IOException {
+    // ---------------------------------------------------------------------
+    // Utilidades de ficheros y streams
+    // ---------------------------------------------------------------------
 
-        ByteArrayOutputStream output =
-                new ByteArrayOutputStream(4096);
-
-        byte[] buffer = new byte[8192];
-        int count;
-
-        while ((count = input.read(buffer)) != -1) {
-            if (count > 0) {
-                output.write(buffer, 0, count);
-            }
+    @NonNull
+    private static byte[] readAll(@NonNull InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            if (n > 0) out.write(buf, 0, n);
         }
-
-        return output.toByteArray();
+        return out.toByteArray();
     }
 
-    private static void moveNewFile(
-            File source,
-            File destination) throws IOException {
-
-        if (!source.isFile()) {
-            throw new IOException(
-                    "No existe el archivo temporal: "
-                            + source.getName()
-            );
+    private static void moveNewFile(@NonNull File src, @NonNull File dst) throws IOException {
+        if (!src.isFile()) {
+            throw new IOException("No existe el archivo temporal: " + src.getName());
         }
-
-        if (destination.exists()) {
-            throw new IOException(
-                    "Se protege un archivo existente: "
-                            + destination.getName()
-            );
+        if (dst.exists()) {
+            throw new IOException("Se protege el archivo existente: " + dst.getName());
         }
-
-        if (!source.renameTo(destination)) {
-            throw new IOException(
-                    "No se pudo publicar el archivo: "
-                            + destination.getName()
-            );
+        if (!src.renameTo(dst)) {
+            throw new IOException("No se pudo publicar el archivo: " + dst.getName());
         }
     }
 
-    private static void deleteIfExists(File file)
-            throws IOException {
+    private static void deleteIfExists(@NonNull File f) throws IOException {
+        if (f.exists() && !f.delete()) {
+            throw new IOException("No se pudo limpiar: " + f.getName());
+        }
+    }
 
-        if (file.exists() && !file.delete()) {
-            throw new IOException(
-                    "No se pudo limpiar el archivo temporal: "
-                            + file.getName()
-            );
+    private static void deleteQuietly(@NonNull File f) {
+        if (f.exists() && !f.delete()) {
+            Log.w(TAG, "No se pudo borrar: " + f.getName());
         }
     }
 }
