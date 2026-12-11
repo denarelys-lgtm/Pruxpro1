@@ -50,63 +50,37 @@ import java.util.Date;
 
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
 
-/**
- * Owns Prux's ADB identity.
- *
- * <p><b>Objetivo:</b> emparejar una vez, funcionar de por vida. La identidad
- * RSA nunca se regenera automáticamente. El usuario solo re-empareja si él lo
- * decide mediante {@link #forceResetIdentity(Context)}.
- *
- * <p><b>Correcciones aplicadas:</b>
- * <ul>
- *   <li>Registro del BouncyCastle completo bajo el nombre "BC" para evitar el
- *       proveedor recortado de Android que no soporta {@code SHA256withRSA}.</li>
- *   <li>Fallback automático a provider por defecto si "BC" falla.</li>
- *   <li>Cache del error de identidad para evitar reintentos masivos en bucle.</li>
- *   <li>Certificado con validez de 100 años (ADB no valida expiración).</li>
- *   <li>Zeroización de material sensible en memoria.</li>
- *   <li>Persistencia atómica con temp + rename + verificación.</li>
- * </ul>
- */
 public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
 
     private static final String TAG = "PruxAdb";
 
-    // ---- Archivos ----
     private static final String CERT_FILE      = "prux_adb_cert.pem";
     private static final String KEY_FILE       = "prux_adb_private.key";
     private static final String CERT_TEMP_FILE = "prux_adb_cert.pem.tmp";
 
-    // ---- Criptografía ----
     private static final String BC_PROVIDER_NAME = "BC";
     private static final String CERT_ALGORITHM   = "SHA256withRSA";
     private static final String KEY_ALGORITHM    = "RSA";
     private static final int    KEY_SIZE_BITS    = 2048;
 
-    /** 100 años. El daemon ADB no valida expiración, así que es funcionalmente eterno. */
     private static final long VALIDITY_MS = 100L * 365L * 24L * 60L * 60L * 1000L;
 
-    // ---- Identidad ----
     private static final String DEVICE_NAME  = "Prux";
     private static final String CERT_SUBJECT = "CN=Prux";
 
-    // ---- PEM ----
     private static final int PEM_LINE_WIDTH = 64;
 
-    // ---- Misc ----
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private static volatile PruxAdbConnectionManager instance;
     private static volatile AdbIdentityException lastFailure;
 
-    // ---------------------------------------------------------------------
-    // Registro de BouncyCastle completo (reemplaza el recortado de Android)
-    // ---------------------------------------------------------------------
+    // ✅ Campos de instancia (faltaban antes)
+    private final PrivateKey  privateKey;
+    private final Certificate certificate;
 
     static {
         try {
-            // Android 9+ bloquea el BC del sistema. Intentamos reemplazarlo
-            // por el BouncyCastle completo (bcprov + bcpkix) que incluye la app.
             Security.removeProvider(BC_PROVIDER_NAME);
         } catch (Throwable t) {
             Log.w(TAG, "No se pudo remover BC del sistema (normal en Android 9+)", t);
@@ -121,19 +95,11 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
     }
 
-    // ---------------------------------------------------------------------
-    // Excepción de dominio
-    // ---------------------------------------------------------------------
-
     public static final class AdbIdentityException extends Exception {
         public AdbIdentityException(@NonNull String message, @Nullable Throwable cause) {
             super(message, cause);
         }
     }
-
-    // ---------------------------------------------------------------------
-    // Singleton con cache de error
-    // ---------------------------------------------------------------------
 
     public static PruxAdbConnectionManager getInstance(@NonNull Context context)
             throws AdbIdentityException {
@@ -145,8 +111,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
             local = instance;
             if (local != null) return local;
 
-            // Si ya falló antes, no reintentar hasta reset explícito.
-            // Esto evita el "Long monitor contention" por reintentos masivos.
             AdbIdentityException cached = lastFailure;
             if (cached != null) throw cached;
 
@@ -162,10 +126,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
     }
 
-    /**
-     * Borra la identidad persistida. Destruye el pairing.
-     * Solo debe invocarse con consentimiento explícito del usuario.
-     */
     public static synchronized void forceResetIdentity(@NonNull Context context) {
         Context app = context.getApplicationContext();
         File dir = app.getFilesDir();
@@ -189,10 +149,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
         lastFailure = null;
     }
-
-    // ---------------------------------------------------------------------
-    // Constructor
-    // ---------------------------------------------------------------------
 
     private PruxAdbConnectionManager(@NonNull Context context) throws AdbIdentityException {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
@@ -223,7 +179,7 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
                 if (pk == null || ct == null) {
                     throw new IOException("Archivos presentes pero ilegibles.");
                 }
-                validateIdentity(pk, ct, /* warnOnExpiry = */ true);
+                validateIdentity(pk, ct, true);
             } catch (Exception e) {
                 throw new AdbIdentityException(
                         "La identidad ADB está corrupta o el Keystore ya no la descifra. " +
@@ -238,7 +194,7 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
                 KeyPair pair = generateKeyPair();
                 pk = pair.getPrivate();
                 ct = createCertificate(pair.getPublic(), pk);
-                validateIdentity(pk, ct, /* warnOnExpiry = */ false);
+                validateIdentity(pk, ct, false);
                 persistNewIdentity(context, pk, ct);
             } catch (Exception e) {
                 throw new AdbIdentityException(
@@ -251,10 +207,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         Log.i(TAG, "Identidad ADB lista (" + KEY_SIZE_BITS + "-bit RSA).");
     }
 
-    // ---------------------------------------------------------------------
-    // Contrato de AbsAdbConnectionManager
-    // ---------------------------------------------------------------------
-
     @NonNull @Override protected PrivateKey  getPrivateKey()  { return privateKey; }
     @NonNull @Override protected Certificate getCertificate() { return certificate; }
     @NonNull @Override protected String      getDeviceName()  { return DEVICE_NAME; }
@@ -263,10 +215,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
     public void close() throws IOException {
         disconnect();
     }
-
-    // ---------------------------------------------------------------------
-    // Generación y validación
-    // ---------------------------------------------------------------------
 
     @NonNull
     private static KeyPair generateKeyPair() throws GeneralSecurityException {
@@ -305,12 +253,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
     }
 
-    /**
-     * Construye el {@link ContentSigner} intentando primero con el BC completo
-     * registrado por la app. Si por alguna razón falla, reintenta sin forzar
-     * provider (usa el default de Android, que sí tiene {@code SHA256withRSA}
-     * desde API 1).
-     */
     @NonNull
     private static ContentSigner buildContentSigner(@NonNull PrivateKey priv)
             throws Exception {
@@ -340,15 +282,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
     }
 
-    /**
-     * Valida que la clave privada corresponde al certificado y que ambos son
-     * utilizables para ADB.
-     *
-     * <p><b>Nota crítica:</b> la expiración del certificado NO es un error.
-     * El daemon ADB solo hace challenge-response con la pubkey; nunca comprueba
-     * {@code notAfter}. La expiración se registra como warning para diagnóstico,
-     * pero jamás bloquea la carga.
-     */
     private static void validateIdentity(@NonNull PrivateKey priv,
                                          @NonNull Certificate cert,
                                          boolean warnOnExpiry) throws Exception {
@@ -403,10 +336,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
     }
 
-    // ---------------------------------------------------------------------
-    // Persistencia atómica
-    // ---------------------------------------------------------------------
-
     private static void persistNewIdentity(@NonNull Context ctx,
                                            @NonNull PrivateKey priv,
                                            @NonNull Certificate cert) throws Exception {
@@ -431,7 +360,7 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
             if (verificationKey == null) {
                 throw new SecurityException("No se pudo releer la clave privada recién escrita.");
             }
-            validateIdentity(verificationKey, cert, /* warnOnExpiry = */ false);
+            validateIdentity(verificationKey, cert, false);
 
             moveNewFile(certTemp, certFinal);
 
@@ -443,10 +372,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
             throw e;
         }
     }
-
-    // ---------------------------------------------------------------------
-    // I/O del certificado (PEM público)
-    // ---------------------------------------------------------------------
 
     @Nullable
     private static Certificate readCertificate(@NonNull Context ctx) throws Exception {
@@ -480,10 +405,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
         }
         return sb.toString().getBytes(StandardCharsets.US_ASCII);
     }
-
-    // ---------------------------------------------------------------------
-    // I/O de la clave privada (Keystore-backed, AES-256-GCM)
-    // ---------------------------------------------------------------------
 
     @Nullable
     private static PrivateKey readPrivateKey(@NonNull Context ctx) throws Exception {
@@ -536,10 +457,6 @@ public final class PruxAdbConnectionManager extends AbsAdbConnectionManager {
                 EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB)
                 .build();
     }
-
-    // ---------------------------------------------------------------------
-    // Utilidades de ficheros y streams
-    // ---------------------------------------------------------------------
 
     @NonNull
     private static byte[] readAll(@NonNull InputStream in) throws IOException {
