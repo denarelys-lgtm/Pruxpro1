@@ -14,19 +14,29 @@ public final class LauncherVisibility {
     private static final String LAUNCHER_ALIAS =
             "com.example.detectcamera.PruxLauncher";
 
+    // Agrega aquí prefijos de modelo (en mayúsculas) que muestren el fallo del A02s
+    private static final String[] MODELS_WITH_LAUNCHER_BUG = {
+            "SM-A025"
+    };
+
     private LauncherVisibility() {
         // Utility class
     }
 
-    private static boolean isGalaxyA02s() {
+    private static boolean needsAdbRefuerzo() {
         String model = Build.MODEL == null
                 ? "" : Build.MODEL.toUpperCase(Locale.ROOT);
-        return "samsung".equalsIgnoreCase(Build.MANUFACTURER)
-                && model.startsWith("SM-A025");
+
+        for (String prefix : MODELS_WITH_LAUNCHER_BUG) {
+            if (model.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * En Galaxy A02s oculta/muestra el alias usando PackageManager + refuerzo ADB.
+     * En modelos con el fallo del A02s aplica PackageManager + refuerzo ADB.
      * En otros equipos mantiene el alias habilitado al pedir ocultar para conservarlo en SideApps.
      */
     public static void setVisible(Context context, boolean visible) {
@@ -35,8 +45,7 @@ public final class LauncherVisibility {
                 LAUNCHER_ALIAS
         );
 
-        if (!isGalaxyA02s()) {
-            // En dispositivos distintos al A02s, mantener habilitado para que SideApps lo muestre
+        if (!needsAdbRefuerzo()) {
             if (!visible) {
                 Log.d(TAG, "Ocultación PM omitida en este equipo para conservar visibilidad en SideApps");
             }
@@ -44,7 +53,6 @@ public final class LauncherVisibility {
             return;
         }
 
-        // Comportamiento específico para Galaxy A02s (SM-A025*)
         setPmState(
                 context,
                 componentName,
@@ -61,7 +69,7 @@ public final class LauncherVisibility {
                 PruxPrivilegedBridge.disableLauncherComponent(context, flat);
             }
         } catch (Throwable t) {
-            Log.e(TAG, "Refuerzo ADB falló en Galaxy A02s", t);
+            Log.e(TAG, "Refuerzo ADB falló en dispositivo con refuerzo activo", t);
         }
     }
 
@@ -78,7 +86,7 @@ public final class LauncherVisibility {
     }
 
     /**
-     * Oculta el icono (solo en Galaxy A02s; en otros equipos lo deja habilitado).
+     * Oculta el icono en modelos con refuerzo ADB; en otros lo deja habilitado.
      */
     public static void hide(Context context) {
         setVisible(context, false);
