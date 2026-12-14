@@ -3,34 +3,72 @@ package com.example.detectcamera;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.os.Build;
+import android.util.Log;
+
+import java.util.Locale;
 
 public final class LauncherVisibility {
 
+    private static final String TAG = "LauncherVisibility";
     private static final String LAUNCHER_ALIAS =
             "com.example.detectcamera.PruxLauncher";
+
+    // Agrega aquí prefijos de modelo (en mayúsculas) que tengan caché rebelde en el launcher
+    private static final String[] MODELS_WITH_LAUNCHER_BUG = {
+            "SM-A025"
+    };
 
     private LauncherVisibility() {
         // Utility class
     }
 
+    private static boolean needsAdbRefuerzo() {
+        String model = Build.MODEL == null
+                ? "" : Build.MODEL.toUpperCase(Locale.ROOT);
+
+        for (String prefix : MODELS_WITH_LAUNCHER_BUG) {
+            if (model.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * Muestra u oculta únicamente el icono
-     * de la aplicación en el launcher.
+     * Cambia el estado de PruxLauncher en PackageManager y, si el dispositivo está
+     * en MODELS_WITH_LAUNCHER_BUG, aplica el refuerzo mediante PruxPrivilegedBridge.
      */
     public static void setVisible(Context context, boolean visible) {
-
         ComponentName componentName = new ComponentName(
                 context,
                 LAUNCHER_ALIAS
         );
 
-        context.getPackageManager().setComponentEnabledSetting(
-                componentName,
-                visible
-                        ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                        : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                PackageManager.DONT_KILL_APP
-        );
+        try {
+            context.getPackageManager().setComponentEnabledSetting(
+                    componentName,
+                    visible
+                            ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP
+            );
+        } catch (Exception e) {
+            Log.e(TAG, "setComponentEnabledSetting falló", e);
+        }
+
+        if (needsAdbRefuerzo()) {
+            String flat = componentName.flattenToString();
+            try {
+                if (visible) {
+                    PruxPrivilegedBridge.enableLauncherComponent(context, flat);
+                } else {
+                    PruxPrivilegedBridge.disableLauncherComponent(context, flat);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Refuerzo ADB falló", t);
+            }
+        }
     }
 
     /**
@@ -51,7 +89,6 @@ public final class LauncherVisibility {
      * Indica si el alias del launcher está habilitado.
      */
     public static boolean isVisible(Context context) {
-
         ComponentName componentName = new ComponentName(
                 context,
                 LAUNCHER_ALIAS
@@ -60,6 +97,7 @@ public final class LauncherVisibility {
         int state = context.getPackageManager()
                 .getComponentEnabledSetting(componentName);
 
-        return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+        return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                && state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
     }
 }
