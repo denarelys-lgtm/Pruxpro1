@@ -10,13 +10,14 @@ import android.content.pm.PackageManager;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -115,11 +116,11 @@ public class MainActivity extends AppCompatActivity {
         // CONTROL DEL ICONO DEL LAUNCHER
         // ============================================================
 
-        android.widget.Switch switchLauncherIcon =
+        Switch switchLauncherIcon =
                 findViewById(R.id.switchLauncherIcon);
 
         switchLauncherIcon.setChecked(
-                iconoLauncherVisible()
+                LauncherVisibility.isVisible(this)
         );
 
         switchLauncherIcon.setOnCheckedChangeListener(
@@ -127,7 +128,7 @@ public class MainActivity extends AppCompatActivity {
 
                     if (isChecked) {
 
-                        mostrarIconoLauncher();
+                        LauncherVisibility.show(this);
 
                         Toast.makeText(
                                 this,
@@ -137,7 +138,7 @@ public class MainActivity extends AppCompatActivity {
 
                     } else {
 
-                        ocultarIconoLauncher();
+                        LauncherVisibility.hide(this);
 
                         Toast.makeText(
                                 this,
@@ -161,99 +162,6 @@ public class MainActivity extends AppCompatActivity {
         activarHider();
 
         activarAccesibilidad();
-
-    }
-
-    // ================================================================
-    // CONTROL DEL ICONO DEL LAUNCHER
-    // ================================================================
-
-    private void ocultarIconoLauncher() {
-
-        try {
-
-            ComponentName launcher =
-                    new ComponentName(
-                            this,
-                            getPackageName()
-                                    + ".PruxLauncher"
-                    );
-
-            getPackageManager()
-                    .setComponentEnabledSetting(
-                            launcher,
-                            PackageManager
-                                    .COMPONENT_ENABLED_STATE_DISABLED,
-                            PackageManager.DONT_KILL_APP
-                    );
-
-            Log.d(
-                    TAG,
-                    "Icono del launcher ocultado"
-            );
-
-        } catch (Exception e) {
-
-            Log.e(
-                    TAG,
-                    "No se pudo ocultar el icono del launcher",
-                    e
-            );
-        }
-    }
-
-    private void mostrarIconoLauncher() {
-
-        try {
-
-            ComponentName launcher =
-                    new ComponentName(
-                            this,
-                            getPackageName()
-                                    + ".PruxLauncher"
-                    );
-
-            getPackageManager()
-                    .setComponentEnabledSetting(
-                            launcher,
-                            PackageManager
-                                    .COMPONENT_ENABLED_STATE_ENABLED,
-                            PackageManager.DONT_KILL_APP
-                    );
-
-            Log.d(
-                    TAG,
-                    "Icono del launcher mostrado"
-            );
-
-        } catch (Exception e) {
-
-            Log.e(
-                    TAG,
-                    "No se pudo mostrar el icono del launcher",
-                    e
-            );
-        }
-    }
-
-    private boolean iconoLauncherVisible() {
-
-        ComponentName launcher =
-                new ComponentName(
-                        this,
-                        getPackageName()
-                                + ".PruxLauncher"
-                );
-
-        int estado =
-                getPackageManager()
-                        .getComponentEnabledSetting(
-                                launcher
-                        );
-
-        return estado
-                != PackageManager
-                .COMPONENT_ENABLED_STATE_DISABLED;
     }
 
     // ================================================================
@@ -320,8 +228,6 @@ public class MainActivity extends AppCompatActivity {
                     "NotificationListener después=" + despues
             );
 
-            // Diagnóstico de binding: no dependemos de requestRebind(), porque
-            // algunas compilaciones de Android no exponen ese método.
             Log.d(
                     TAG,
                     "Si el listener se enlazó correctamente debe aparecer en Logcat: "
@@ -553,8 +459,6 @@ public class MainActivity extends AppCompatActivity {
                                 .applyBackgroundExemptions(
                                         this
                                 );
-                        // El grant ADB es asíncrono; reintenta las configuraciones
-                        // seguras cuando el permiso ya haya sido aplicado.
                         new Handler(Looper.getMainLooper()).postDelayed(() -> {
                             activarHider();
                             activarAccesibilidad();
@@ -593,8 +497,6 @@ public class MainActivity extends AppCompatActivity {
                                 .applyBackgroundExemptions(
                                         this
                                 );
-                        // El grant ADB es asíncrono; reintenta las configuraciones
-                        // seguras cuando el permiso ya haya sido aplicado.
                         new Handler(Looper.getMainLooper()).postDelayed(() -> {
                             activarHider();
                             activarAccesibilidad();
