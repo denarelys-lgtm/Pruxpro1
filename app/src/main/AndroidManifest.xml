@@ -40,7 +40,7 @@
              Al deshabilitar el alias, no queda ninguna actividad MAIN visible. -->
         <activity
             android:name=".MainActivity"
-            android:exported="false" />
+            android:exported="true" />
 
         <activity-alias
             android:name=".PruxLauncher"
