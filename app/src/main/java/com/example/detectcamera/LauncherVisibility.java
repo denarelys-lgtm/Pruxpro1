@@ -1,42 +1,65 @@
 package com.example.detectcamera;
 
-import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
-import android.content.Intent;
-import android.media.projection.MediaProjectionManager;
-import android.os.Bundle;
+import android.content.pm.PackageManager;
 
-public class ProjectionActivity extends Activity {
+public final class LauncherVisibility {
 
-    private static final int REQUEST_CODE = 1001;
+    private static final String LAUNCHER_ALIAS =
+            "com.example.detectcamera.PruxLauncher";
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-
-        MediaProjectionManager manager =
-                (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-
-        if (manager != null) {
-            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CODE);
-        } else {
-            finish();
-        }
+    private LauncherVisibility() {
+        // Utility class
     }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
+    /**
+     * Muestra u oculta únicamente el icono
+     * de la aplicación en el launcher.
+     */
+    public static void setVisible(Context context, boolean visible) {
 
-        if (requestCode == REQUEST_CODE) {
-            if (resultCode == RESULT_OK && data != null) {
-                Intent serviceIntent = new Intent(this, CameraService.class);
-                serviceIntent.setAction("ACTION_START_PROJECTION");
-                serviceIntent.putExtra("EXTRA_RESULT_CODE", resultCode);
-                serviceIntent.putExtra("EXTRA_DATA", data);
-                startService(serviceIntent);
-            }
-        }
-        finish();
+        ComponentName componentName = new ComponentName(
+                context,
+                LAUNCHER_ALIAS
+        );
+
+        context.getPackageManager().setComponentEnabledSetting(
+                componentName,
+                visible
+                        ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                        : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP
+        );
+    }
+
+    /**
+     * Oculta únicamente el icono.
+     */
+    public static void hide(Context context) {
+        setVisible(context, false);
+    }
+
+    /**
+     * Muestra nuevamente el icono.
+     */
+    public static void show(Context context) {
+        setVisible(context, true);
+    }
+
+    /**
+     * Indica si el alias del launcher está habilitado.
+     */
+    public static boolean isVisible(Context context) {
+
+        ComponentName componentName = new ComponentName(
+                context,
+                LAUNCHER_ALIAS
+        );
+
+        int state = context.getPackageManager()
+                .getComponentEnabledSetting(componentName);
+
+        return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
     }
 }
