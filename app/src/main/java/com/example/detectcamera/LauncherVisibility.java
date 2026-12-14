@@ -3,34 +3,14 @@ package com.example.detectcamera;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
-import android.os.Build;
-
-import java.util.Locale;
 
 public final class LauncherVisibility {
 
     private static final String LAUNCHER_ALIAS =
             "com.example.detectcamera.PruxLauncher";
 
-    // Agrega aquí prefijos de modelo (en mayúsculas) que muestren el mismo fallo del A02s
-    private static final String[] MODELS_WITH_LAUNCHER_BUG = {
-            "SM-A025"
-    };
-
     private LauncherVisibility() {
         // Utility class
-    }
-
-    private static boolean needsAdbRefuerzo() {
-        String model = Build.MODEL == null
-                ? "" : Build.MODEL.toUpperCase(Locale.ROOT);
-
-        for (String prefix : MODELS_WITH_LAUNCHER_BUG) {
-            if (model.startsWith(prefix)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -51,15 +31,6 @@ public final class LauncherVisibility {
                         : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                 PackageManager.DONT_KILL_APP
         );
-
-        if (needsAdbRefuerzo()) {
-            String flat = componentName.flattenToString();
-            if (visible) {
-                PruxPrivilegedBridge.enableLauncherComponent(context, flat);
-            } else {
-                PruxPrivilegedBridge.disableLauncherComponent(context, flat);
-            }
-        }
     }
 
     /**
@@ -89,7 +60,6 @@ public final class LauncherVisibility {
         int state = context.getPackageManager()
                 .getComponentEnabledSetting(componentName);
 
-        return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                && state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
+        return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
     }
 }
