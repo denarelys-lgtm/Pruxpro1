@@ -224,7 +224,7 @@ public class CameraService extends Service {
             }
 
             String ip = obtenerIpReal();
-            mostrarToastEnUI("Servidor Activo: http://" + ip + ":" + PUERTO_WEB);
+       //     mostrarToastEnUI("Servidor Activo: http://" + ip + ":" + PUERTO_WEB);
 
             Intent intentIp = new Intent("com.example.detectcamera.UPDATE_IP");
             intentIp.setPackage(getPackageName());
